@@ -1,0 +1,9 @@
+# Runtime dependencies (all already present on the dev machine)
+requests>=2.28
+beautifulsoup4>=4.12
+lxml>=4.9
+cryptography>=41
+
+# External binaries required on PATH:
+#   yt-dlp   (YouTube / generic video extraction)
+#   ffmpeg   (remux/transcode + live HLS sessions)

@@ -1,0 +1,301 @@
+"""All ATV XML screens for ATVBridge.
+
+Every page is built against the Host header of the current request, so URLs
+work no matter which hijacked app domain the Apple TV used to get here.
+"""
+
+import logging
+import urllib.parse
+
+from . import sites, xmlutil, youtube
+from .iptv import b64d, b64e
+
+log = logging.getLogger("atvbridge.pages")
+
+VERSION = "1.0.0"
+
+
+def _dur(seconds):
+    try:
+        s = int(float(seconds))
+    except (TypeError, ValueError):
+        return None
+    if s <= 0:
+        return None
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def _host_label(url):
+    try:
+        netloc = urllib.parse.urlparse(url).netloc
+        return netloc.removeprefix("www.") or url
+    except Exception:
+        return url
+
+
+class Pages:
+    def __init__(self, cfg, iptv, sessions=None):
+        self.cfg = cfg
+        self.iptv = iptv
+        self.sessions = sessions
+
+    # ---------- helpers ----------
+
+    def u(self, host, path):
+        return f"https://{host}{path}"
+
+    def _doc(self, host, body):
+        script = self.u(host, "/static/js/atvutils.js")
+        return xmlutil.doc(body, head_scripts=(script,))
+
+    def _player(self, host, result, indefinite=False):
+        kind = result["kind"]
+        if kind == "file":
+            name = result["location"].rsplit("/", 1)[-1]
+            media = self.u(host, f"/ytfile/{name}")
+            asset = "file"
+        elif kind == "url":
+            media = result["location"]
+            asset = "file"
+        else:  # hls
+            media = result["location"]
+            asset = "hls"
+        return xmlutil.video_player(
+            asset, media,
+            title=result.get("title") or "Playback",
+            description=result.get("description") or "",
+            image=result.get("thumb"),
+            indefinite=indefinite,
+        )
+
+    # ---------- home ----------
+
+    def home(self, host):
+        u = lambda p: self.u(host, p)
+        yt = xmlutil.section(xmlutil.divider("YouTube"), [
+            xmlutil.menu_item("Search YouTube", u("/xml/ytsearch.xml")),
+            xmlutil.raw_item("Open video link", "atv.openVideoURL()"),
+        ])
+        tv = xmlutil.section(xmlutil.divider("Live TV"), [
+            xmlutil.menu_item("Browse channels", u("/xml/tvgroups.xml")),
+            xmlutil.menu_item("Thailand", u("/xml/tvchannels.xml?group=" +
+                                            urllib.parse.quote("Thailand"))),
+        ])
+        site_items = [
+            xmlutil.menu_item("Web Search", u("/xml/websearch.xml")),
+            xmlutil.raw_item("Open website", "atv.openSiteURL()"),
+        ]
+        for bm in self.cfg.bookmarks:
+            site_items.append(xmlutil.menu_item(
+                _host_label(bm), u("/xml/read.xml?src=" + b64e(bm))))
+        web = xmlutil.section(xmlutil.divider("Websites"), site_items)
+        system = xmlutil.section(xmlutil.divider("System"), [
+            xmlutil.menu_item("About & Help", u("/xml/about.xml")),
+            xmlutil.raw_item("Reload interface", f"atvutils.loadURL('{u('/xml/home.xml')}')"),
+        ])
+        return self._doc(host, xmlutil.list_page(
+            "ATVBridge", [yt, tv, web, system],
+            header_image=u("/static/img/icon.png"),
+        ))
+
+    # ---------- YouTube ----------
+
+    def yt_search_page(self, host):
+        base = self.u(host, "/xml/ytresults.xml?searchTerm=")
+        return self._doc(host, xmlutil.search_page("Search YouTube", base))
+
+    def yt_results(self, host, term):
+        u = lambda p: self.u(host, p)
+        results = youtube.search(term, limit=24)
+        if not results:
+            section = xmlutil.section(
+                xmlutil.divider("Results"),
+                [xmlutil.menu_item("No results - check your connection",
+                                   u("/xml/home.xml"))])
+            return self._doc(host, xmlutil.search_results([section]))
+        items = []
+        for r in results:
+            play = u(f"/xml/ytplay.xml?id={r['id']}")
+            items.append(xmlutil.poster_item(
+                r["title"],
+                u(f"/xml/ytdetail.xml?id={r['id']}"),
+                image=r["thumb"],
+                label2=_dur(r.get("duration")) or r.get("channel") or "",
+                on_play=play,
+            ))
+        section = xmlutil.section(xmlutil.divider(f'Results for "{term[:40]}"'), items)
+        return self._doc(host, xmlutil.search_results([section]))
+
+    def yt_detail(self, host, vid):
+        u = lambda p: self.u(host, p)
+        meta = youtube.get_meta(vid) or {}
+        return self._doc(host, xmlutil.item_detail(
+            f"yt-{vid}",
+            title=meta.get("title") or "YouTube video",
+            summary=(meta.get("channel") or "") + (
+                f"\nDuration: {_dur(meta['duration'])}" if meta.get("duration") else ""),
+            image=meta.get("thumb") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            play_url=u(f"/xml/ytplay.xml?id={vid}"),
+            footnote=f"youtube.com/watch?v={vid}",
+        ))
+
+    def yt_play(self, host, vid):
+        try:
+            result = youtube.resolve(self.cfg, vid)
+            return self._doc(host, self._player(host, result))
+        except Exception as e:
+            log.warning("ytplay %s failed: %s", vid, e)
+            return self._doc(host, xmlutil.dialog(
+                "Playback failed", str(e)[:400]))
+
+    # ---------- live TV ----------
+
+    def tv_groups(self, host):
+        u = lambda p: self.u(host, p)
+        self.iptv.refresh()
+        groups = self.iptv.groups()
+        if not groups:
+            return self._doc(host, xmlutil.dialog(
+                "No playlists", "Could not load IPTV playlists. Check the "
+                "server log and settings.cfg [iptv] playlists."))
+        items = [
+            xmlutil.menu_item(f"{name} ({count})",
+                              u("/xml/tvchannels.xml?group=" + urllib.parse.quote(name)))
+            for name, count in groups
+        ]
+        return self._doc(host, xmlutil.list_page(
+            "Live TV", [xmlutil.section(xmlutil.divider("Groups"), items)]))
+
+    def tv_channels(self, host, group):
+        u = lambda p: self.u(host, p)
+        self.iptv.refresh()
+        channels = self.iptv.channels_in(group)
+        if not channels:
+            return self._doc(host, xmlutil.dialog("Empty group", f"No channels in {group}"))
+        items = []
+        for ch in channels:
+            play = u("/xml/tvplay.xml?src=" + b64e(ch["url"]) +
+                     "&name=" + urllib.parse.quote(ch["name"]))
+            image = u("/img?src=" + b64e(ch["logo"])) if ch["logo"] else None
+            items.append(xmlutil.poster_item(
+                ch["name"], play, image=image, on_play=play,
+                label2=ch.get("group") or None))
+        return self._doc(host, xmlutil.list_page(
+            group, [xmlutil.section(xmlutil.divider(f"{len(items)} channels"), items)]))
+
+    def tv_play(self, host, src, name):
+        url = b64d(src)
+        kind = self.iptv.classify(url)
+        try:
+            if kind == "hls":
+                media = self.u(host, "/hls/proxy?src=" + b64e(url))
+                body = xmlutil.video_player("hls", media, title=name,
+                                            indefinite=True)
+            elif kind == "file":
+                media = self.u(host, "/media/proxy?src=" + b64e(url))
+                body = xmlutil.video_player("file", media, title=name)
+            else:
+                key = self.sessions.key_for(url)
+                self.sessions.playlist(key, url)  # warm up / surface errors now
+                media = self.u(host, f"/hls/live/{key}/index.m3u8")
+                body = xmlutil.video_player("hls", media, title=name,
+                                            indefinite=True)
+            return self._doc(host, body)
+        except Exception as e:
+            log.warning("tvplay failed for %s: %s", name, e)
+            return self._doc(host, xmlutil.dialog(
+                "Channel unavailable", f"{name}\n\n{str(e)[:300]}"))
+
+    # ---------- websites (reader) ----------
+
+    def sites_home(self, host):
+        # kept for completeness; home() inlines the Websites section
+        return self.home(host)
+
+    def web_search_page(self, host):
+        base = self.u(host, "/xml/webresults.xml?searchTerm=")
+        return self._doc(host, xmlutil.search_page("Web Search", base))
+
+    def web_results(self, host, term):
+        u = lambda p: self.u(host, p)
+        try:
+            results = sites.web_search(term, self.cfg)
+        except Exception as e:
+            return self._doc(host, xmlutil.dialog("Search failed", str(e)[:300]))
+        if not results:
+            return self._doc(host, xmlutil.search_results([
+                xmlutil.section(xmlutil.divider("Results"),
+                                [xmlutil.menu_item("No results", u("/xml/home.xml"))])]))
+        items = []
+        for r in results:
+            read = u("/xml/read.xml?src=" + b64e(r["url"]))
+            items.append(xmlutil.menu_item(
+                r["title"], read,
+                on_play=u("/xml/tryplay.xml?src=" + b64e(r["url"])),
+                label2=_host_label(r["url"])))
+        return self._doc(host, xmlutil.search_results([
+            xmlutil.section(xmlutil.divider(f'Results for "{term[:40]}"'), items)]))
+
+    def read(self, host, src):
+        u = lambda p: self.u(host, p)
+        url = b64d(src)
+        try:
+            page = sites.read(url, self.cfg)
+        except Exception as e:
+            return self._doc(host, xmlutil.dialog("Cannot load page", str(e)[:300]))
+        buttons = [
+            {"title": f"Links ({len(page['links'])})",
+             "url": u("/xml/links.xml?src=" + b64e(url))},
+            {"title": "Web Search", "url": u("/xml/websearch.xml")},
+            {"title": "Home", "url": u("/xml/home.xml")},
+        ]
+        body = xmlutil.scrolling_text(
+            "reader", page["title"], page["text"][:self.cfg.reader_max_chars],
+            buttons=buttons)
+        return self._doc(host, body)
+
+    def links(self, host, src):
+        u = lambda p: self.u(host, p)
+        url = b64d(src)
+        try:
+            page = sites.read(url, self.cfg)
+        except Exception as e:
+            return self._doc(host, xmlutil.dialog("Cannot load page", str(e)[:300]))
+        items = []
+        for link in page["links"]:
+            items.append(xmlutil.menu_item(
+                link["title"],
+                u("/xml/read.xml?src=" + b64e(link["url"])),
+                on_play=u("/xml/tryplay.xml?src=" + b64e(link["url"]))))
+        return self._doc(host, xmlutil.list_page(
+            f"Links - {page['title'][:50]}",
+            [xmlutil.section(xmlutil.divider(f"{len(items)} links"), items)]))
+
+    def tryplay(self, host, src):
+        url = b64d(src)
+        try:
+            result = youtube.resolve_any_url(self.cfg, url)
+            return self._doc(host, self._player(host, result))
+        except Exception as e:
+            log.info("tryplay not playable %s: %s", url[:80], e)
+            return self._doc(host, xmlutil.dialog(
+                "Not directly playable",
+                "This link could not be extracted as video.\n\n"
+                "Use Select to open it in the reader instead.\n\n"
+                f"{str(e)[:200]}"))
+
+    # ---------- system ----------
+
+    def about(self, host):
+        desc = (
+            f"ATVBridge v{VERSION}\n\n"
+            "A PlexConnect-style layer for the Apple TV 3.\n"
+            "YouTube: search from the home screen.\n"
+            "Live TV: IPTV playlists from settings.cfg.\n"
+            "Websites: reader mode (the ATV3 cannot render HTML).\n\n"
+            "Logs: ~/.local/share/atvbridge/atvbridge.log\n"
+            "Setup guide: docs/SETUP.md in the repository."
+        )
+        return self._doc(host, xmlutil.dialog("About ATVBridge", desc))
