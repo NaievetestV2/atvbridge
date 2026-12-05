@@ -69,7 +69,11 @@ def build_response(request, rcode=0, answers=b"", ancount=0, aa=True):
         qend = len(request)
 
     flags = 0x8000  # QR
-    flags |= request[2] & 0x79  # keep opcode + RD + CD bits
+    # request[2] is the HIGH byte of the request flags (opcode + RD); it must
+    # be shifted back into place. ORing it unshifted dumped RD (0x01) into the
+    # low byte - i.e. the RCODE field - so every answer went out as FORMERR
+    # and the Apple TV rejected all of them.
+    flags |= (request[2] & 0x79) << 8  # keep opcode + RD bits
     flags |= 0x0400 if aa else 0  # AA
     flags |= 0x0080  # RA
     flags |= rcode & 0x0F
@@ -82,7 +86,7 @@ def make_a_answer(ip, ttl=60):
     return struct.pack("!HHHLH", 0xC00C, 1, 1, ttl, 4) + socket.inet_aton(ip)
 
 
-def handle_packet(data, cfg, log, respond):
+def handle_packet(data, cfg, log, respond, peer="?"):
     try:
         qname, qend = decode_name(data, 12)
         if qend + 4 > len(data):
@@ -92,28 +96,33 @@ def handle_packet(data, cfg, log, respond):
         return
 
     hijacked = qname in cfg.hijack_domains
+    proxied = qname in getattr(cfg, "proxy_domains", ())
     blocked = cfg.block_apple_updates and qname in APPLE_UPDATE_DOMAINS
 
     if blocked:
-        log.debug("dns: blocked apple-update %s", qname)
+        log.info("dns: blocked apple-update %s (for %s)", qname, peer)
         if qtype == 1:  # A
             respond(build_response(data, answers=make_a_answer("127.0.0.1"), ancount=1))
         else:
             respond(build_response(data, rcode=3))  # NXDOMAIN
         return
 
-    if hijacked:
+    if hijacked or proxied:
+        kind = "hijack" if hijacked else "proxy"
         if qtype == 1:  # A
-            log.debug("dns: hijack A %s -> %s", qname, cfg.host_ip)
+            log.info("dns: %s A %s -> %s (for %s)", kind, qname, cfg.host_ip, peer)
             respond(build_response(data, answers=make_a_answer(cfg.host_ip), ancount=1))
         elif qtype == 28:  # AAAA: empty NOERROR so IPv6 never bypasses us
-            log.debug("dns: hijack AAAA %s -> empty", qname)
+            log.info("dns: %s AAAA %s -> empty (for %s)", kind, qname, peer)
             respond(build_response(data, ancount=0))
         else:
+            log.info("dns: %s type%d %s -> empty (for %s)", kind, qtype, qname, peer)
             respond(build_response(data, ancount=0))
         return
 
-    # forward untouched
+    # forward untouched (logged at INFO: seeing these proves the ATV is using
+    # this resolver at all - only clients pointed here generate them)
+    log.info("dns: fwd %s type%d (for %s)", qname, qtype, peer)
     try:
         up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         up.settimeout(3.0)
@@ -122,7 +131,7 @@ def handle_packet(data, cfg, log, respond):
         up.close()
         respond(resp)
     except OSError as e:
-        log.debug("dns: forward failed for %s: %s", qname, e)
+        log.warning("dns: forward failed for %s: %s", qname, e)
         try:
             respond(build_response(data, rcode=2))  # SERVFAIL
         except Exception:
@@ -162,7 +171,9 @@ def start(cfg, log, stop):
                         pass
 
             threading.Thread(
-                target=handle_packet, args=(data, cfg, log, respond), daemon=True
+                target=handle_packet,
+                args=(data, cfg, log, respond, addr[0]),
+                daemon=True,
             ).start()
         sock.close()
 

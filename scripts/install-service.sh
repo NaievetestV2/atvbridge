@@ -4,7 +4,10 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-USER_NAME="$(id -un)"
+# The invoking user, even after this script re-execs itself through sudo
+# (plain `id -un` would return root on the second pass and the service would
+# run as root with its data under /root).
+USER_NAME="${SUDO_USER:-$(id -un)}"
 UNIT="/etc/systemd/system/atvbridge.service"
 
 if [[ $EUID -ne 0 ]]; then

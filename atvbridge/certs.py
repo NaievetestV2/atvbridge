@@ -23,7 +23,8 @@ def ensure_cert(cfg):
     key_path = os.path.join(cfg.data_dir, "key.pem")
     meta_path = os.path.join(cfg.data_dir, "cert_meta.json")
 
-    expected = {"domains": sorted(cfg.hijack_domains), "ip": cfg.host_ip}
+    all_domains = sorted(set(cfg.hijack_domains) | set(getattr(cfg, "proxy_domains", [])))
+    expected = {"domains": all_domains, "ip": cfg.host_ip}
     try:
         with open(meta_path) as f:
             meta = json.load(f)
@@ -38,7 +39,7 @@ def ensure_cert(cfg):
     except (OSError, ValueError, KeyError):
         pass
 
-    _generate(cert_path, key_path, cfg.hijack_domains, cfg.host_ip)
+    _generate(cert_path, key_path, all_domains, cfg.host_ip)
     with open(meta_path, "w") as f:
         json.dump(expected, f, indent=2)
     return cert_path, key_path

@@ -43,6 +43,9 @@ class Config:
         # [hijack]
         domains = cp.get("hijack", "domains", fallback="trailers.apple.com")
         self.hijack_domains = [d.strip().lower().rstrip(".") for d in domains.split(",") if d.strip()]
+        # domains whose traffic we pass through to the real origin (reverse proxy)
+        proxy = cp.get("hijack", "proxy_domains", fallback="")
+        self.proxy_domains = [d.strip().lower().rstrip(".") for d in proxy.split(",") if d.strip()]
 
         # [youtube]
         self.youtube_enabled = cp.getboolean("youtube", "enabled", fallback=True)

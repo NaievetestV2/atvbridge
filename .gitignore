@@ -3,3 +3,11 @@ __pycache__/
 .cache/
 *.log
 .venv/
+
+# never commit local secrets (passwords, tokens) - defense in depth;
+# keep credentials outside the repo (e.g. /tmp) whenever possible
+*.pass
+*.secret
+*.token
+.secrets/
+sudopass
