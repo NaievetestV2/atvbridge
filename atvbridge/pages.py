@@ -5,6 +5,7 @@ work no matter which hijacked app domain the Apple TV used to get here.
 """
 
 import logging
+import threading
 import urllib.parse
 
 from . import sites, xmlutil, youtube
@@ -142,13 +143,34 @@ class Pages:
         ))
 
     def yt_play(self, host, vid):
-        try:
-            result = youtube.resolve(self.cfg, vid)
-            return self._doc(host, self._player(host, result))
-        except Exception as e:
-            log.warning("ytplay %s failed: %s", vid, e)
+        # Resolve in a worker with a bounded wait. First play of a long
+        # video can mean downloading 100+ MB before the player page can be
+        # built; an unbounded handler starves the ATV's XHR until it gives
+        # up with "HTTP 0". After 45s show a preparing dialog instead - the
+        # download keeps running and the retry hits the cache instantly.
+        box = {}
+
+        def work():
+            try:
+                box["ok"] = youtube.resolve(self.cfg, vid)
+            except Exception as e:  # noqa: BLE001 - surfaced via the dialog
+                box["err"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(45)
+        if "ok" in box:
+            return self._doc(host, self._player(host, box["ok"]))
+        if "err" in box:
+            log.warning("ytplay %s failed: %s", vid, box["err"])
             return self._doc(host, xmlutil.dialog(
-                "Playback failed", str(e)[:400]))
+                "Playback failed", str(box["err"])[:400]))
+        log.info("ytplay %s still preparing after 45s", vid)
+        return self._doc(host, xmlutil.dialog(
+            "Preparing video",
+            "This video is being downloaded (first play only - long videos "
+            "can take a few minutes). Press Play again in a minute: it will "
+            "start instantly once ready."))
 
     # ---------- live TV ----------
 

@@ -216,10 +216,13 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
             return out
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"]
         cmd += ["-user_agent", cfg.iptv_user_agent]
+        # abort a stalled transfer after 60s (microseconds) instead of
+        # holding the global remux lock for the full 30-minute timeout
+        stall = ["-rw_timeout", "60000000"]
         if plan["kind"] in ("remux", "transcode"):
-            cmd += ["-i", plan["video_url"]]
+            cmd += stall + ["-i", plan["video_url"]]
             if plan.get("audio_url"):
-                cmd += ["-i", plan["audio_url"], "-map", "0:v:0", "-map", "1:a:0"]
+                cmd += stall + ["-i", plan["audio_url"], "-map", "0:v:0", "-map", "1:a:0"]
             if plan["kind"] == "remux":
                 cmd += ["-c", "copy"]
             else:
@@ -228,15 +231,18 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
                     "-c:a", "aac", "-b:a", "128k",
                 ]
         else:
-            cmd += ["-i", plan["url"], "-c", "copy"]
+            cmd += stall + ["-i", plan["url"], "-c", "copy"]
         cmd += ["-movflags", "+faststart", "-f", "mp4", tmp]
         log.info("ffmpeg %s: %s", plan["kind"], cache_key)
+        t0 = time.monotonic()
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
         except subprocess.TimeoutExpired:
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise RuntimeError("ffmpeg timed out")
+        log.info("ffmpeg %s: %s done in %.0fs (rc=%s)", plan["kind"], cache_key,
+                 time.monotonic() - t0, proc.returncode)
         if proc.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
             if os.path.exists(tmp):
                 os.unlink(tmp)

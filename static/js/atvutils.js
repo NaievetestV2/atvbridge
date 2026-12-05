@@ -34,7 +34,10 @@ var atvutils = ATVUtils = {
         var proxy = new atv.ProxyDocument;
         proxy.show();
         var xhr = new XMLHttpRequest();
+        var cancelled = false;
+        var timedOut = false;
         proxy.onCancel = function () {
+            cancelled = true;
             try { xhr.abort(); } catch (e) {}
         };
         try {
@@ -43,8 +46,11 @@ var atvutils = ATVUtils = {
             proxy.loadXML(me.makeErrorDocument("Bad URL", String(e)));
             return;
         }
+        xhr.timeout = 120000;
+        xhr.ontimeout = function () { timedOut = true; };
         xhr.onreadystatechange = function () {
             if (xhr.readyState !== 4) { return; }
+            if (cancelled) { return; }  // user backed out: not an error
             try {
                 if (xhr.status === 200 && xhr.responseXML) {
                     proxy.loadXML(xhr.responseXML, function (ok) {
@@ -53,6 +59,12 @@ var atvutils = ATVUtils = {
                                 "Cannot display page", url));
                         }
                     });
+                } else if (timedOut) {
+                    proxy.loadXML(me.makeErrorDocument(
+                        "Still preparing",
+                        url.indexOf("ytplay") >= 0
+                            ? "The server is downloading this video (first play only). Press Play again in a minute - it will start instantly once ready."
+                            : "The server took too long to answer. Check that it is running, then try again."));
                 } else {
                     proxy.loadXML(me.makeErrorDocument(
                         "Request failed", "HTTP " + xhr.status + " - " + url));
@@ -70,17 +82,26 @@ var atvutils = ATVUtils = {
     loadAndSwapURL: function (url) {
         var me = this;
         var xhr = new XMLHttpRequest();
+        var timedOut = false;
         try {
             xhr.open("GET", url, true);
         } catch (e) {
             atv.loadXML(me.makeErrorDocument("Bad URL", String(e)));
             return;
         }
+        xhr.timeout = 120000;
+        xhr.ontimeout = function () { timedOut = true; };
         xhr.onreadystatechange = function () {
             if (xhr.readyState !== 4) { return; }
             try {
                 if (xhr.status === 200 && xhr.responseXML) {
                     atv.loadXML(xhr.responseXML);
+                } else if (timedOut) {
+                    atv.loadXML(me.makeErrorDocument(
+                        "Still preparing",
+                        url.indexOf("ytplay") >= 0
+                            ? "The server is downloading this video (first play only). Press Play again in a minute - it will start instantly once ready."
+                            : "The server took too long to answer. Check that it is running, then try again."));
                 } else {
                     atv.loadXML(me.makeErrorDocument(
                         "Request failed", "HTTP " + xhr.status));
