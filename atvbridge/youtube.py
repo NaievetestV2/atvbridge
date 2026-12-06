@@ -16,9 +16,11 @@ import re
 import shutil
 import requests
 import subprocess
-import tempfile
 import threading
 import time
+import urllib.parse
+
+from . import cookies
 
 log = logging.getLogger("atvbridge.youtube")
 
@@ -52,72 +54,14 @@ def _run(cmd, timeout=120):
     )
 
 
-def _cookie_args(cfg):
-    """['--cookies', path] for VIDEO extraction (search, watch pages).
+def _jar(cfg):
+    """Fallback netscape jar (only used when Firefox has no cookies).
 
-    Uses an auth-stripped copy of the jar: yt-dlp treats LOGIN_INFO plus any
-    SAPISID-family cookie as "logged in" and then walks its authenticated
-    player clients (tv_samsung/web_embedded/web) which return no formats on
-    this setup - unauthenticated sessions use visionos, which does. The
-    stripped copy keeps the bot-check/consent cookies, so YouTube still
-    serves formats. Feeds need the login and use _feed_cookie_args().
+    All real cookie material is read FRESH from Firefox at request time by
+    atvbridge.cookies - YouTube rotates login cookies every few minutes, so
+    any stored jar goes stale almost immediately (feeds start 401-ing).
     """
-    path = getattr(cfg, "yt_cookies", "") if cfg is not None else ""
-    if not path or not os.path.isfile(path):
-        return []
-    guest = _guest_cookie_file(path)
-    return ["--cookies", guest or path]
-
-
-def _feed_cookie_copy(cfg):
-    """Throwaway copy of the full jar for a single feed run.
-
-    yt-dlp rewrites its --cookies file after every run and can drop
-    LOGIN_INFO from it (permanently breaking the feeds), so feed runs get a
-    temp copy to mutate instead of the real jar."""
-    src = getattr(cfg, "yt_cookies", "") if cfg is not None else ""
-    if not src or not os.path.isfile(src):
-        return None
-    try:
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(src) or ".",
-                                   prefix=".feed-cookies.")
-        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
-            shutil.copyfileobj(inp, out)
-        os.chmod(tmp, 0o600)
-        return tmp
-    except OSError:
-        return None
-
-
-_GUEST_STRIP = ("LOGIN_INFO", "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
-_guest_done = {}
-
-
-def _guest_cookie_file(src):
-    """Auth-stripped copy of src (mode 600), rebuilt when src changes.
-    Returns None if the copy can't be written (caller falls back to src)."""
-    dst = src + ".guest"
-    try:
-        smtime = os.path.getmtime(src)
-        if os.path.exists(dst) and _guest_done.get(dst) == smtime:
-            return dst
-        kept = []
-        with open(src, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.rstrip("\n").split("\t")
-                if (not line.startswith("#") and len(parts) >= 7
-                        and parts[5] in _GUEST_STRIP):
-                    continue
-                kept.append(line)
-        tmp = dst + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.writelines(kept)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dst)
-        _guest_done[dst] = smtime
-        return dst
-    except OSError:
-        return None
+    return getattr(cfg, "yt_cookies", "") if cfg is not None else ""
 
 
 def search(cfg, term, limit=24):
@@ -126,17 +70,22 @@ def search(cfg, term, limit=24):
     if not term:
         return []
     tmpl = SEP.join(["%(id)s", "%(title)s", "%(duration)s", "%(channel)s"])
-    cmd = [
-        "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
-        "--socket-timeout", "10", "--print", tmpl,
-    ] + _cookie_args(cfg) + [
-        f"ytsearch{limit}:{term}",
-    ]
-    try:
-        proc = _run(cmd, timeout=45)
-    except subprocess.TimeoutExpired:
-        log.warning("search timeout for %r", term)
-        return []
+    proc = None
+    for attempt in range(2):
+        try:
+            with cookies.yt_cookies(guest=True, fallback=_jar(cfg)) as cargs:
+                proc = _run([
+                    "yt-dlp", "--flat-playlist", "--no-warnings",
+                    "--playlist-end", str(limit), "--socket-timeout", "10",
+                    "--print", tmpl,
+                ] + cargs + [f"ytsearch{limit}:{term}"], timeout=45)
+            break
+        except subprocess.TimeoutExpired:
+            log.warning("search timeout for %r", term)
+            if attempt + 1 < 2:
+                time.sleep(4)
+                continue
+            return []
     results = []
     for line in proc.stdout.splitlines():
         parts = line.split(SEP)
@@ -157,26 +106,291 @@ def search(cfg, term, limit=24):
     return results
 
 
+def search_playlists(cfg, term, limit=8):
+    """Playlist-only YouTube search. Flat ytsearch never returns playlists,
+    but the results page with the playlist filter (sp=EgIQAw==) does.
+    Returns [{id, title}] with real playlist ids."""
+    term = (term or "").strip()
+    if not term:
+        return []
+    url = ("https://www.youtube.com/results?search_query="
+           + urllib.parse.quote(term) + "&sp=EgIQAw%3D%3D")
+    tmpl = SEP.join(["%(id)s", "%(title)s"])
+    with cookies.yt_cookies(guest=True, fallback=_jar(cfg)) as cargs:
+        cmd = [
+            "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
+            "--socket-timeout", "10", "--print", tmpl,
+        ] + cargs + [url]
+        try:
+            proc = _run(cmd, timeout=45)
+        except subprocess.TimeoutExpired:
+            log.warning("playlist search timeout for %r", term)
+            return []
+    out, seen = [], set()
+    for line in proc.stdout.splitlines():
+        parts = line.split(SEP)
+        if len(parts) < 2 or not parts[0]:
+            continue
+        pid = parts[0]
+        # playlist ids only (RD mixes can't be opened as playlist?list=)
+        if not pid.startswith(("PL", "UU", "OL")) or pid in seen:
+            continue
+        seen.add(pid)
+        out.append({"id": pid, "title": parts[1]})
+    return out
+
+
+# ---- related / up-next (innertube next API, watch page as fallback) ----
+
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+# public YouTube web client key (same one every web player sends)
+NEXT_URL = ("https://www.youtube.com/youtubei/v1/next"
+            "?key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8")
+_related_cache = {}
+_RELATED_TTL = 60
+
+
+def _scan_json_objs(text, key, limit=40):
+    """Parsed JSON objects following '"key":' in text (brace-balanced scan).
+
+    The watch page embeds ytInitialData as a JS literal; naive regex can't
+    match nested objects, so count braces while respecting strings."""
+    out, i = [], 0
+    needle = '"' + key + '":'
+    while len(out) < limit:
+        i = text.find(needle, i)
+        if i == -1:
+            break
+        j = text.find("{", i)
+        if j == -1:
+            break
+        depth, k, instr, esc = 0, j, False, False
+        while k < len(text):
+            c = text[k]
+            if instr:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    instr = False
+            else:
+                if c == '"':
+                    instr = True
+                elif c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+            k += 1
+        try:
+            out.append(json.loads(text[j:k + 1]))
+        except (ValueError, IndexError):
+            pass
+        i = k + 1
+    return out
+
+
+def _channel_from(parts):
+    """First metadata part that isn't a view count / duration / date."""
+    for c in parts:
+        if re.fullmatch(r"\d[\d.,]*\s*[KMB]?", c):        # 53K, 1.2M, 388
+            continue
+        if re.fullmatch(r"\d+:\d{2}(:\d{2})?", c):        # 12:34
+            continue
+        if re.fullmatch(r"\d+\s*[hdwmy]s?\s+ago", c):     # 1d ago, 2w ago
+            continue
+        return c
+    return ""
+
+
+def oembed_meta(vid):
+    """Title/channel/thumb via YouTube's public oEmbed endpoint - tiny,
+    instant and never bot-checked. Fallback for detail pages when the
+    watch-page scrape (related()) is rate-limited or has no meta yet."""
+    try:
+        r = requests.get(
+            "https://www.youtube.com/oembed",
+            params={"url": f"https://www.youtube.com/watch?v={vid}",
+                    "format": "json"},
+            headers={"User-Agent": _UA},
+            timeout=10,
+        )
+        if not r.ok:
+            return None
+        d = r.json()
+    except (requests.RequestException, ValueError):
+        return None
+    title = d.get("title") or ""
+    if not title:
+        return None
+    meta = {
+        "id": vid,
+        "title": title,
+        "duration": None,
+        "channel": d.get("author_name") or "",
+        "thumb": (d.get("thumbnail_url")
+                  or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+    }
+    remember_meta(vid, meta)
+    return meta
+
+
+def _find_key(obj, key):
+    """Every value stored under `key` anywhere in a parsed JSON tree."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                yield v
+            else:
+                yield from _find_key(v, key)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _find_key(v, key)
+
+
+def _lockup_meta(o):
+    """search()-shaped dict from a lockupViewModel, or None when the entry
+    isn't a plain video (ads, playlists, channels, malformed)."""
+    cid = o.get("contentId") or ""
+    if not re.fullmatch(r"[\w-]{11}", cid):
+        return None
+    md = (o.get("metadata") or {}).get("lockupMetadataViewModel") or {}
+    title = (md.get("title") or {}).get("content") or ""
+    if not title:
+        return None
+    parts = []
+    rows = ((md.get("metadata") or {}).get("contentMetadataViewModel")
+            or {}).get("metadataRows") or []
+    for row in rows:
+        for p in row.get("metadataParts") or []:
+            c = (p.get("text") or {}).get("content")
+            if c:
+                parts.append(c)
+    return {
+        "id": cid,
+        "title": title,
+        "duration": None,
+        "channel": _channel_from(parts),
+        "thumb": f"https://i.ytimg.com/vi/{cid}/hqdefault.jpg",
+    }
+
+
+def related(cfg, vid, limit=12):
+    """Up-next / related videos - the "what plays next" shelf.
+
+    Primary source: the innertube /youtubei/v1/next POST, which is the same
+    API YouTube's own player calls for up-next. It answers even while plain
+    watch-page GETs are bot-check-walled (429 google.com/sorry), and returns
+    slightly different entries with the full cookie header, i.e. personalized
+    for the logged-in account. Falls back to scraping the watch page, which
+    also carries the CURRENT video's title/channel/length for meta.
+    Plain requests: no cookie file for yt-dlp to mutate.
+    Returns search()-shaped dicts."""
+    hit = _related_cache.get(vid)
+    if hit and time.time() - hit[0] < _RELATED_TTL:
+        return hit[1]
+    ck = cookies.cookie_header()
+    lockups = None
+    try:
+        r = requests.post(
+            NEXT_URL,
+            json={"context": {"client": {
+                      "clientName": "WEB", "clientVersion": "2.20261120.01.00",
+                      "hl": "en", "gl": "US"}},
+                  "videoId": vid},
+            headers={"User-Agent": _UA, "Content-Type": "application/json",
+                     "Accept-Language": "en-US,en;q=0.9", "Cookie": ck},
+            timeout=15,
+        )
+        r.raise_for_status()
+        found = [o for o in _find_key(r.json(), "lockupViewModel")
+                 if isinstance(o, dict)]
+        if found:
+            lockups = found
+    except (requests.RequestException, ValueError) as e:
+        log.warning("related next-api failed for %s: %s", vid, e)
+    if lockups is None:
+        # fallback: the watch page (also carries the current video's details)
+        try:
+            r = requests.get(
+                f"https://www.youtube.com/watch?v={vid}",
+                headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9",
+                         "Accept": "text/html,application/xhtml+xml",
+                         "Cookie": ck},
+                timeout=15,
+            )
+            r.raise_for_status()
+        except requests.RequestException as e:
+            # 429 google.com/sorry = IP-level burst bot-check; rate-limit
+            # windows are minutes long, so don't retry inline - remember the
+            # miss for a minute (titles still come from oembed_meta)
+            log.warning("related fetch failed for %s: %s", vid, e)
+            _related_cache[vid] = (time.time(), [])
+            return []
+        for vd in _scan_json_objs(r.text, "videoDetails", limit=2):
+            if vd.get("videoId") == vid and vd.get("title"):
+                remember_meta(vid, {
+                    "id": vid,
+                    "title": vd["title"],
+                    "duration": vd.get("lengthSeconds") or None,
+                    "channel": vd.get("author") or "",
+                    "thumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                })
+                break
+        lockups = _scan_json_objs(r.text, "lockupViewModel")
+    out, seen = [], {vid}
+    for o in lockups:
+        meta = _lockup_meta(o)
+        if meta is None or meta["id"] in seen:
+            continue
+        remember_meta(meta["id"], meta)
+        seen.add(meta["id"])
+        out.append(meta)
+        if len(out) >= limit:
+            break
+    if out:
+        if len(_related_cache) > 24:
+            _related_cache.clear()
+        _related_cache[vid] = (time.time(), out)
+    return out
+
+
+# feed results are stable enough for a minute - keeps repeat opens on the
+# ATV instant instead of re-running yt-dlp each time
+_feed_cache = {}
+_FEED_TTL = 60
+
+
 def feed(cfg, url, limit=30):
     """Flat list of a logged-in feed/playlist URL (subscriptions, history,
     liked, mixes, channel pages). Same dict shape as search()."""
+    key = (url, limit)
+    hit = _feed_cache.get(key)
+    if hit and time.time() - hit[0] < _FEED_TTL:
+        return hit[1]
     tmpl = SEP.join(["%(id)s", "%(title)s", "%(duration)s", "%(channel)s"])
-    jar = _feed_cookie_copy(cfg)
-    cmd = [
-        "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
-        "--socket-timeout", "10", "--print", tmpl,
-    ] + (["--cookies", jar] if jar else []) + [url]
-    try:
-        proc = _run(cmd, timeout=60)
-    except subprocess.TimeoutExpired:
-        log.warning("feed timeout for %s", url)
-        return []
-    finally:
-        if jar:
-            try:
-                os.unlink(jar)
-            except OSError:
-                pass
+    # FULL jar: feeds need the login. cookies.yt_cookies hands yt-dlp a temp
+    # file (yt-dlp rewrites its --cookies file after every run and used to
+    # drop LOGIN_INFO from the real one, permanently killing the feeds).
+    proc = None
+    for attempt in range(2):
+        try:
+            with cookies.yt_cookies(guest=False, fallback=_jar(cfg)) as cargs:
+                proc = _run([
+                    "yt-dlp", "--flat-playlist", "--no-warnings",
+                    "--playlist-end", str(limit), "--socket-timeout", "10",
+                    "--print", tmpl,
+                ] + cargs + [url], timeout=60)
+            break
+        except subprocess.TimeoutExpired:
+            log.warning("feed timeout for %s", url)
+            if attempt + 1 < 2:
+                time.sleep(6)
+                continue
+            return []
     results = []
     for line in proc.stdout.splitlines():
         parts = line.split(SEP)
@@ -194,6 +408,10 @@ def feed(cfg, url, limit=30):
         results.append(meta)
     if not results and proc.returncode != 0:
         log.warning("yt-dlp feed failed (%s): %s", url, (proc.stderr or "")[-500:])
+    if results:
+        if len(_feed_cache) > 32:
+            _feed_cache.clear()
+        _feed_cache[key] = (time.time(), results)
     return results
 
 
@@ -202,11 +420,12 @@ def _fetch_info(cfg, url_or_id):
     target = url_or_id
     if re.fullmatch(r"[\w-]{11}", url_or_id):
         target = f"https://www.youtube.com/watch?v={url_or_id}"
-    proc = _run(
-        ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "15", "--no-playlist"]
-        + _cookie_args(cfg) + [target],
-        timeout=180,
-    )
+    with cookies.yt_cookies(guest=True, fallback=_jar(cfg)) as cargs:
+        proc = _run(
+            ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "15", "--no-playlist"]
+            + cargs + [target],
+            timeout=180,
+        )
     if proc.returncode != 0 or not proc.stdout.strip():
         raise RuntimeError("yt-dlp failed: " + (proc.stderr or "unknown error")[-400:])
     return json.loads(proc.stdout)

@@ -122,7 +122,8 @@ def scrolling_text(page_id, title, text, buttons=()):
     )
 
 
-def item_detail(page_id, title, summary, image=None, subtitle=None, play_url=None, footnote=None):
+def item_detail(page_id, title, summary, image=None, subtitle=None, play_url=None,
+                footnote=None, bottom=""):
     sub = f"<subtitle>{esc(subtitle)}</subtitle>" if subtitle else ""
     img = f'<image style="moviePoster">{esc(image)}</image>' if image else ""
     fn = f"<footnote>{esc(footnote)}</footnote>" if footnote else ""
@@ -137,7 +138,30 @@ def item_detail(page_id, title, summary, image=None, subtitle=None, play_url=Non
         )
     return (
         f'<itemDetail id="{esc(page_id)}"><title>{esc(title)}</title>{sub}'
-        f"<summary>{esc(summary)}</summary>{img}{buttons}{fn}</itemDetail>"
+        f"<summary>{esc(summary)}</summary>{img}{buttons}{fn}{bottom}</itemDetail>"
+    )
+
+
+def shelf_video(label, url, image, subtitle=None, on_play=None):
+    """16:9 poster for a shelf (used by the related-videos bottomShelf)."""
+    sub = f"<subtitle>{esc(subtitle)}</subtitle>" if subtitle else ""
+    img = f"<image>{esc(image)}</image>" if image else ""
+    play = f' onPlay="{attr(js_load(on_play))}"' if on_play else ""
+    return (
+        f'<sixteenByNinePoster id="i{abs(hash(label + url)) % 100000}" '
+        f'accessibilityLabel="{attr(label)}" alwaysShowTitles="true" '
+        f'onSelect="{attr(js_load(url))}"{play}>'
+        f"<title>{esc(label)}</title>{sub}{img}"
+        "<defaultImage>resource://16x9.png</defaultImage></sixteenByNinePoster>"
+    )
+
+
+def bottom_shelf(shelf_id, items_xml):
+    """itemDetail bottomShelf holding shelf_video() items."""
+    return (
+        f'<bottomShelf><shelf id="{shelf_id}" columnCount="6">'
+        f"<sections><shelfSection><items>{items_xml}</items>"
+        "</shelfSection></sections></shelf></bottomShelf>"
     )
 
 

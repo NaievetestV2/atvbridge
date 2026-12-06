@@ -8,6 +8,7 @@ import logging
 import re
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 from . import sites, xmlutil, youtube
 from .iptv import b64d, b64e
@@ -119,25 +120,43 @@ class Pages:
 
     def yt_results(self, host, term):
         u = lambda p: self.u(host, p)
-        results = youtube.search(self.cfg, term, limit=24)
-        if not results:
-            section = xmlutil.section(
+        # videos and playlists in parallel - the ATV's XHR allows 120s, but
+        # two sequential yt-dlp runs would make typing feel sluggish
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fv = ex.submit(youtube.search, self.cfg, term, 24)
+            fp = ex.submit(youtube.search_playlists, self.cfg, term, 8)
+            results, playlists = fv.result(), fp.result()
+        sections = []
+        if playlists:
+            pitems = [
+                xmlutil.menu_item(
+                    p["title"][:80],
+                    u("/xml/ytfeed.xml?which=pl&list="
+                      + urllib.parse.quote(p["id"])),
+                    label2="Playlist")
+                for p in playlists
+            ]
+            sections.append(xmlutil.section(
+                xmlutil.divider("Playlists"), pitems))
+        if results:
+            items = []
+            for r in results:
+                play = u(f"/xml/ytplay.xml?id={r['id']}")
+                items.append(xmlutil.poster_item(
+                    r["title"],
+                    u(f"/xml/ytdetail.xml?id={r['id']}"),
+                    image=r["thumb"],
+                    label2=_dur(r.get("duration")) or r.get("channel") or "",
+                    on_play=play,
+                ))
+            sections.append(xmlutil.section(
+                xmlutil.divider(f'Results for "{term[:40]}"'), items))
+        if not sections:
+            sections = [xmlutil.section(
                 xmlutil.divider("Results"),
                 [xmlutil.menu_item("No results - check your connection",
-                                   u("/xml/home.xml"))])
-            return self._doc(host, xmlutil.search_results([section]))
-        items = []
-        for r in results:
-            play = u(f"/xml/ytplay.xml?id={r['id']}")
-            items.append(xmlutil.poster_item(
-                r["title"],
-                u(f"/xml/ytdetail.xml?id={r['id']}"),
-                image=r["thumb"],
-                label2=_dur(r.get("duration")) or r.get("channel") or "",
-                on_play=play,
-            ))
-        section = xmlutil.section(xmlutil.divider(f'Results for "{term[:40]}"'), items)
-        return self._doc(host, xmlutil.search_results([section]))
+                                   u("/xml/home.xml"))])]
+        return self._doc(host, xmlutil.search_results(sections))
 
     # logged-in feeds (need the cookies.txt - see scripts/extract-youtube-cookies.py)
     _FEEDS = {
@@ -187,7 +206,26 @@ class Pages:
 
     def yt_detail(self, host, vid):
         u = lambda p: self.u(host, p)
+        # fetch related FIRST: it also remembers the current video's title/
+        # channel from the watch page, so direct opens don't show placeholders
+        rel = youtube.related(self.cfg, vid)
         meta = youtube.get_meta(vid) or {}
+        if not meta.get("title"):
+            # watch page was rate-limited or opened cold - oEmbed still works
+            meta = youtube.oembed_meta(vid) or meta
+        bottom = ""
+        if rel:
+            items = "".join(
+                xmlutil.shelf_video(
+                    r["title"],
+                    u(f"/xml/ytdetail.xml?id={r['id']}"),
+                    image=r["thumb"],
+                    subtitle=r.get("channel") or None,
+                    on_play=u(f"/xml/ytplay.xml?id={r['id']}"),
+                )
+                for r in rel
+            )
+            bottom = xmlutil.bottom_shelf("relatedShelf", items)
         return self._doc(host, xmlutil.item_detail(
             f"yt-{vid}",
             title=meta.get("title") or "YouTube video",
@@ -196,6 +234,7 @@ class Pages:
             image=meta.get("thumb") or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
             play_url=u(f"/xml/ytplay.xml?id={vid}"),
             footnote=f"youtube.com/watch?v={vid}",
+            bottom=bottom,
         ))
 
     def yt_play(self, host, vid):
