@@ -1020,7 +1020,14 @@ def resolve(cfg, target):
 
     Returns dict: {kind: 'file'|'url'|'hls', location, title, description, thumb}
     """
-    info = _fetch_info(cfg, target)
+    try:
+        info = _fetch_info(cfg, target)
+    except RuntimeError:
+        # transient yt-dlp failure (bot-check / network blip): retry once -
+        # finished videos resolve through the remux cache, long ones through
+        # the instant grow-HLS path on the second pass
+        log.warning("ytplay resolve retrying after transient failure: %s", target)
+        info = _fetch_info(cfg, target)
     vid = info.get("id") or target
     title = info.get("title") or "YouTube"
     description = (info.get("description") or "")[:600]
