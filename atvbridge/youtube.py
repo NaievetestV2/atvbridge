@@ -364,33 +364,55 @@ _feed_cache = {}
 _FEED_TTL = 60
 
 
-def feed(cfg, url, limit=30):
-    """Flat list of a logged-in feed/playlist URL (subscriptions, history,
-    liked, mixes, channel pages). Same dict shape as search()."""
-    key = (url, limit)
-    hit = _feed_cache.get(key)
-    if hit and time.time() - hit[0] < _FEED_TTL:
-        return hit[1]
+_FEED_DISK = os.path.expanduser("~/.local/share/atvbridge/yt_feed_cache.json")
+_FEED_DISK_TTL = 1800.0
+
+
+def _feed_disk_load():
+    """Last-good feed results (disk) - used when a fresh yt-dlp run comes
+    back empty, so a transient YouTube hiccup doesn't blank the ATV feeds."""
+    try:
+        with open(_FEED_DISK) as f:
+            data = json.load(f)
+        out = {}
+        now = time.time()
+        feeds = data.get("feeds") or {}
+        for k, v in feeds.items():
+            if now - v.get("ts", 0) < _FEED_DISK_TTL:
+                out[k] = (v["ts"], v["items"])
+        return out
+    except (OSError, ValueError):
+        return {}
+
+
+def _feed_disk_save(key, items):
+    try:
+        data = {"feeds": {}}
+        try:
+            with open(_FEED_DISK) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            pass
+        feeds = data.get("feeds") or {}
+        feeds[str(key)] = {"ts": time.time(), "items": items}
+        with open(_FEED_DISK, "w") as f:
+            json.dump(data, f)
+    except OSError:
+        pass
+
+
+def _run_feed(cfg, url, limit):
+    """One yt-dlp flat-feed run -> (results, returncode, stderr_tail)."""
     tmpl = SEP.join(["%(id)s", "%(title)s", "%(duration)s", "%(channel)s"])
     # FULL jar: feeds need the login. cookies.yt_cookies hands yt-dlp a temp
     # file (yt-dlp rewrites its --cookies file after every run and used to
     # drop LOGIN_INFO from the real one, permanently killing the feeds).
-    proc = None
-    for attempt in range(2):
-        try:
-            with cookies.yt_cookies(guest=False, fallback=_jar(cfg)) as cargs:
-                proc = _run([
-                    "yt-dlp", "--flat-playlist", "--no-warnings",
-                    "--playlist-end", str(limit), "--socket-timeout", "10",
-                    "--print", tmpl,
-                ] + cargs + [url], timeout=60)
-            break
-        except subprocess.TimeoutExpired:
-            log.warning("feed timeout for %s", url)
-            if attempt + 1 < 2:
-                time.sleep(6)
-                continue
-            return []
+    with cookies.yt_cookies(guest=False, fallback=_jar(cfg)) as cargs:
+        proc = _run([
+            "yt-dlp", "--flat-playlist", "--no-warnings",
+            "--playlist-end", str(limit), "--socket-timeout", "10",
+            "--print", tmpl,
+        ] + cargs + [url], timeout=60)
     results = []
     for line in proc.stdout.splitlines():
         parts = line.split(SEP)
@@ -406,12 +428,37 @@ def feed(cfg, url, limit=30):
         }
         remember_meta(vid, meta)
         results.append(meta)
-    if not results and proc.returncode != 0:
-        log.warning("yt-dlp feed failed (%s): %s", url, (proc.stderr or "")[-500:])
+    return results, proc.returncode, (proc.stderr or "")[-500:]
+
+
+def feed(cfg, url, limit=30):
+    """Flat list of a logged-in feed/playlist URL (subscriptions, history,
+    liked, mixes, channel pages). Same dict shape as search()."""
+    key = (url, limit)
+    hit = _feed_cache.get(key)
+    if hit and time.time() - hit[0] < _FEED_TTL:
+        return hit[1]
+    disk = _feed_disk_load().get(str(key))
+    if disk and time.time() - disk[0] < _FEED_DISK_TTL:
+        _feed_cache[key] = disk
+        return disk[1]
+    results, rc, err = [], 0, ""
+    for attempt in range(2):
+        results, rc, err = _run_feed(cfg, url, limit)
+        if results:
+            break
+        if attempt + 1 < 2:
+            log.info("feed %s empty/failed (rc=%s) - retrying once", url, rc)
+            time.sleep(6)
+            continue
+        break
+    if not results and rc != 0:
+        log.warning("yt-dlp feed failed (%s): %s", url, err)
     if results:
         if len(_feed_cache) > 32:
             _feed_cache.clear()
         _feed_cache[key] = (time.time(), results)
+        _feed_disk_save(key, results)
     return results
 
 
