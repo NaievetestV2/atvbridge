@@ -50,12 +50,20 @@ class Config:
         # [youtube]
         self.youtube_enabled = cp.getboolean("youtube", "enabled", fallback=True)
         self.max_cache_gb = cp.getfloat("youtube", "max_cache_gb", fallback=20)
+        # concurrent "watch while prepping" grow sessions (long split videos)
+        self.yt_max_grow = cp.getint("youtube", "max_grow_sessions", fallback=3)
         self.yt_format = cp.get(
             "youtube", "format",
             fallback="bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1]/b",
         )
         self.yt_cache_dir = os.path.join(self.data_dir, "cache", "youtube")
         os.makedirs(self.yt_cache_dir, exist_ok=True)
+        # optional Netscape cookies.txt (logged-in YouTube: subscriptions feed,
+        # mixes, age-restricted videos). Extracted from the PC's Firefox with
+        # scripts/extract-youtube-cookies.py
+        self.yt_cookies = _expand(cp.get(
+            "youtube", "cookies_file",
+            fallback=os.path.join(self.data_dir, "youtube-cookies.txt")))
 
         # [iptv]
         playlists = cp.get("iptv", "playlists", fallback="")

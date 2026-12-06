@@ -10,8 +10,10 @@ Never cache googlevideo URLs (they expire in ~6h) - cache the remuxed file.
 
 import json
 import logging
+import math
 import os
 import re
+import shutil
 import requests
 import subprocess
 import threading
@@ -49,7 +51,16 @@ def _run(cmd, timeout=120):
     )
 
 
-def search(term, limit=24):
+def _cookie_args(cfg):
+    """['--cookies', path] when a cookies.txt exists (logged-in YouTube:
+    subscriptions feed, mixes, age-restricted videos)."""
+    path = getattr(cfg, "yt_cookies", "") if cfg is not None else ""
+    if path and os.path.isfile(path):
+        return ["--cookies", path]
+    return []
+
+
+def search(cfg, term, limit=24):
     """Flat YouTube search. Returns list of dicts."""
     term = (term or "").strip()
     if not term:
@@ -58,6 +69,7 @@ def search(term, limit=24):
     cmd = [
         "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
         "--socket-timeout", "10", "--print", tmpl,
+    ] + _cookie_args(cfg) + [
         f"ytsearch{limit}:{term}",
     ]
     try:
@@ -85,13 +97,47 @@ def search(term, limit=24):
     return results
 
 
-def _fetch_info(url_or_id):
+def feed(cfg, url, limit=30):
+    """Flat list of a logged-in feed/playlist URL (subscriptions, history,
+    liked, mixes, channel pages). Same dict shape as search()."""
+    tmpl = SEP.join(["%(id)s", "%(title)s", "%(duration)s", "%(channel)s"])
+    cmd = [
+        "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
+        "--socket-timeout", "10", "--print", tmpl,
+    ] + _cookie_args(cfg) + [url]
+    try:
+        proc = _run(cmd, timeout=60)
+    except subprocess.TimeoutExpired:
+        log.warning("feed timeout for %s", url)
+        return []
+    results = []
+    for line in proc.stdout.splitlines():
+        parts = line.split(SEP)
+        if len(parts) < 4 or not parts[0]:
+            continue
+        vid, title, dur, channel = parts[0], parts[1], parts[2], parts[3]
+        meta = {
+            "id": vid,
+            "title": title,
+            "duration": dur if dur not in ("NA", "None", "") else None,
+            "channel": channel if channel not in ("NA", "None", "") else "",
+            "thumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        }
+        remember_meta(vid, meta)
+        results.append(meta)
+    if not results and proc.returncode != 0:
+        log.warning("yt-dlp feed failed (%s): %s", url, (proc.stderr or "")[-500:])
+    return results
+
+
+def _fetch_info(cfg, url_or_id):
     """Full yt-dlp JSON for a watch URL / id. Raises RuntimeError on failure."""
     target = url_or_id
     if re.fullmatch(r"[\w-]{11}", url_or_id):
         target = f"https://www.youtube.com/watch?v={url_or_id}"
     proc = _run(
-        ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "15", "--no-playlist", target],
+        ["yt-dlp", "-J", "--no-warnings", "--socket-timeout", "15", "--no-playlist"]
+        + _cookie_args(cfg) + [target],
         timeout=180,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -185,18 +231,377 @@ def _cache_path(cfg, key):
     return os.path.join(cfg.yt_cache_dir, key + ".mp4")
 
 
+# ---------------------------------------------------------------------------
+# Grow sessions: "watch while prepping".
+#
+# Long split-format videos can't be handed to the ATV as one file (the whole
+# download would have to finish first). Instead an ffmpeg job reads the two
+# googlevideo streams and writes local HLS segments faster than realtime, and
+# the ATV starts playing from a gated playlist while the rest keeps arriving.
+#
+# Gating: the playlist only ever shows segments the ATV should be at - first
+# segment alone until it fetches a segment, then one segment of lead beyond
+# whatever it has already fetched. So a (re)joining player always starts at
+# the beginning instead of jumping to the live edge. When ffmpeg finishes it
+# writes #EXT-X-ENDLIST and the session becomes the on-disk cache.
+
+_GROW_SEG_TIME = 6       # target segment seconds
+_GROW_LEAD = 2           # segments published beyond the highest fetched
+_GROW_STALL = 600        # no playlist/segment write for this long -> dead
+_GROW_JOIN_GAP = 30      # playlist silence that means the player left
+_GROW_FIRST_WAIT = 15    # seconds to wait for the first segment
+
+
+class _GrowSession:
+    __slots__ = ("key", "dir", "proc", "created", "last_write", "last_req",
+                 "highest", "failed")
+
+    def __init__(self, key, sdir, proc):
+        self.key = key
+        self.dir = sdir
+        self.proc = proc
+        self.created = time.time()
+        self.last_write = time.time()
+        self.last_req = time.time()
+        self.highest = None   # highest segment index the ATV has fetched
+        self.failed = None
+
+
+class GrowSessions:
+    """ffmpeg -> local HLS for long YouTube videos (watch while prepping)."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.RLock()
+        self.sessions = {}          # key -> _GrowSession
+        self.failed = set()         # keys that fell back to download
+        self.base = cfg.yt_cache_dir
+        self._cleanup_stale()       # leftovers from a previous run
+        threading.Thread(target=self._reaper, daemon=True).start()
+
+    # ---------- lifecycle ----------
+
+    def _cleanup_stale(self):
+        try:
+            names = os.listdir(self.base)
+        except OSError:
+            return
+        for name in names:
+            if not name.endswith(".hls"):
+                continue
+            p = os.path.join(self.base, name)
+            if not os.path.isdir(p):
+                continue
+            # ffmpeg is not running after a restart: keep only finished
+            # sessions (they are a valid cache), drop partial ones
+            if not self._has_endlist(p):
+                shutil.rmtree(p, ignore_errors=True)
+
+    @staticmethod
+    def _has_endlist(sdir):
+        try:
+            with open(os.path.join(sdir, "index.m3u8")) as f:
+                return "#EXT-X-ENDLIST" in f.read()
+        except OSError:
+            return False
+
+    def dir_for(self, key):
+        return os.path.join(self.base, key + ".hls")
+
+    @staticmethod
+    def is_done(sess):
+        """True when ffmpeg finished writing this session (ENDLIST present)."""
+        return sess.proc is None or GrowSessions._has_endlist(sess.dir)
+
+    def get_or_start(self, key, plan):
+        """Return the session for key, spawning ffmpeg if needed.
+        None = cannot grow now (failed key or at capacity) -> caller
+        falls back to the resumable full download."""
+        with self.lock:
+            if key in self.failed:
+                return None
+            sess = self.sessions.get(key)
+            if sess is not None:
+                if (sess.proc is not None and sess.proc.poll() is not None
+                        and not self._has_endlist(sess.dir)):
+                    self._fail_locked(sess, "ffmpeg exited early")
+                    return None
+                sess.last_req = time.time()
+                # fresh play request = re-gate: the (re)joining player must
+                # start at segment 0, not at the live edge
+                sess.highest = None
+                return sess
+            sdir = self.dir_for(key)
+            if os.path.isdir(sdir):
+                if self._has_endlist(sdir):     # finished earlier: pure cache
+                    sess = _GrowSession(key, sdir, None)
+                    self.sessions[key] = sess
+                    return sess
+                shutil.rmtree(sdir, ignore_errors=True)
+            if key in self.failed:
+                return None
+            self._evict_idle_locked()
+            running = [s for s in self.sessions.values()
+                       if s.proc is not None and s.proc.poll() is None]
+            if len(running) >= self.cfg.yt_max_grow:
+                return None
+            return self._spawn(key, plan, sdir)
+
+    def _spawn(self, key, plan, sdir):
+        shutil.rmtree(sdir, ignore_errors=True)
+        os.makedirs(sdir, exist_ok=True)
+        ua = self.cfg.iptv_user_agent
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin",
+               "-user_agent", ua, "-i", plan["video_url"]]
+        if plan.get("audio_url"):
+            cmd += ["-user_agent", ua, "-i", plan["audio_url"],
+                    "-map", "0:v:0", "-map", "1:a:0"]
+        else:
+            cmd += ["-map", "0:v:0"]
+        if plan["kind"] == "transcode":
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                    "-c:a", "aac", "-b:a", "128k"]
+        else:
+            cmd += ["-c", "copy"]
+        cmd += ["-f", "hls", "-hls_time", str(_GROW_SEG_TIME),
+                "-hls_list_size", "0",
+                "-hls_flags", "temp_file+independent_segments",
+                "-hls_segment_filename", os.path.join(sdir, "seg%05d.ts"),
+                os.path.join(sdir, "index.m3u8")]
+        log.info("yt grow: starting %s (%s)", key, plan["kind"])
+        # stderr to a file, not a pipe: an unread pipe fills up and would
+        # block ffmpeg halfway through a 3-hour video
+        errf = open(os.path.join(sdir, "ffmpeg.log"), "w")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                    stderr=errf, text=True)
+        finally:
+            errf.close()
+        sess = _GrowSession(key, sdir, proc)
+        self.sessions[key] = sess
+        return sess
+
+    @staticmethod
+    def _kill(sess):
+        try:
+            if sess.proc is not None:
+                sess.proc.terminate()
+                try:
+                    sess.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    sess.proc.kill()
+        except Exception:
+            pass
+
+    def _fail_locked(self, sess, why):
+        log.warning("yt grow: %s failed (%s)", sess.key, why)
+        self._kill(sess)
+        shutil.rmtree(sess.dir, ignore_errors=True)
+        self.sessions.pop(sess.key, None)
+        self.failed.add(sess.key)   # that key falls back to _ffmpeg_remap
+
+    def _evict_idle_locked(self):
+        cap = self.cfg.yt_max_grow
+        while True:
+            running = [s for s in self.sessions.values()
+                       if s.proc is not None and s.proc.poll() is None]
+            if len(running) < cap:
+                return
+            idle = [s for s in running if time.time() - s.last_req > 120]
+            if not idle:
+                return
+            victim = min(idle, key=lambda s: s.last_req)
+            log.info("yt grow: evicting idle session %s", victim.key)
+            self._fail_locked(victim, "evicted (idle)")
+
+    def _reaper(self):
+        while True:
+            time.sleep(15)
+            with self.lock:
+                for sess in list(self.sessions.values()):
+                    now = time.time()
+                    if sess.proc is None:      # adopted finished cache
+                        if not os.path.isdir(sess.dir):
+                            self.sessions.pop(sess.key, None)
+                        continue
+                    rc = sess.proc.poll()
+                    if rc is not None:
+                        if rc == 0 and self._has_endlist(sess.dir):
+                            log.info("yt grow: %s finished", sess.key)
+                            sess.proc = None    # stays as cache
+                        else:
+                            err = ""
+                            try:
+                                with open(os.path.join(sess.dir, "ffmpeg.log")) as f:
+                                    err = f.read()[-300:]
+                            except OSError:
+                                pass
+                            self._fail_locked(sess, f"rc={rc} {err}".strip())
+                        continue
+                    # stall: no new playlist write for _GROW_STALL seconds
+                    pl = os.path.join(sess.dir, "index.m3u8")
+                    try:
+                        last = os.path.getmtime(pl)
+                    except OSError:
+                        last = sess.created
+                    if now - max(last, sess.created) > _GROW_STALL:
+                        self._fail_locked(sess, "stalled (no segments)")
+
+    # ---------- serving ----------
+
+    @staticmethod
+    def _parse(text):
+        """Tolerant m3u8 parse -> ([(dur, name), ...], ended)."""
+        segs, ended, dur = [], False, None
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("#EXTINF:"):
+                try:
+                    dur = float(line[8:].split(",")[0])
+                except ValueError:
+                    dur = float(_GROW_SEG_TIME)
+            elif line.startswith("#EXT-X-ENDLIST"):
+                ended = True
+            elif not line.startswith("#") and re.fullmatch(r"seg\d+\.ts", line):
+                segs.append((dur if dur is not None else float(_GROW_SEG_TIME), line))
+                dur = None
+        return segs, ended
+
+    def _read_playlist(self, sess, wait):
+        path = os.path.join(sess.dir, "index.m3u8")
+        deadline = time.time() + wait
+        while True:
+            try:
+                with open(path) as f:
+                    text = f.read()
+                segs, ended = self._parse(text)
+                if segs or ended:
+                    return segs, ended
+            except OSError:
+                pass
+            if sess.proc is not None and sess.proc.poll() is not None:
+                raise RuntimeError("video stream failed to start")
+            if time.time() >= deadline:
+                raise RuntimeError("stream did not start")
+            time.sleep(0.3)
+
+    def playlist(self, key, wait=_GROW_FIRST_WAIT):
+        with self.lock:
+            sess = self.sessions.get(key)
+            if sess is None:
+                # finished session from before a restart: adopt from disk
+                sdir = self.dir_for(key)
+                if os.path.isdir(sdir) and self._has_endlist(sdir):
+                    sess = _GrowSession(key, sdir, None)
+                    self.sessions[key] = sess
+                else:
+                    raise KeyError(key)
+            # a long gap since the last request = the player left and came
+            # back: restart the reveal at the beginning
+            now = time.time()
+            if now - sess.last_req > _GROW_JOIN_GAP:
+                sess.highest = None
+            sess.last_req = now
+        segs, ended = self._read_playlist(sess, wait)
+        with self.lock:
+            if ended:
+                shown = segs
+            elif sess.highest is None:
+                shown = segs[:1]          # gate: only the first segment
+            else:
+                shown = segs[:sess.highest + 1 + _GROW_LEAD]
+            if not shown:
+                shown = segs[:1]
+        return self._render(shown, ended)
+
+    @staticmethod
+    def _render(shown, ended):
+        target = max(int(math.ceil(d)) for d, _ in shown)
+        out = ["#EXTM3U", "#EXT-X-VERSION:3",
+               f"#EXT-X-TARGETDURATION:{target}",
+               "#EXT-X-MEDIA-SEQUENCE:0"]
+        for dur, name in shown:
+            out.append(f"#EXTINF:{dur:.6f},")
+            out.append(name)
+        if ended:
+            out.append("#EXT-X-ENDLIST")
+        return "\n".join(out) + "\n"
+
+    def segment(self, key, name):
+        if not re.fullmatch(r"seg\d{5,}\.ts", name):
+            raise ValueError("bad segment name")
+        with self.lock:
+            sess = self.sessions.get(key)
+            if sess is None:
+                raise KeyError(key)
+            sess.last_req = time.time()
+            try:
+                sess.highest = max(sess.highest or 0,
+                                   int(re.search(r"\d+", name).group()))
+            except ValueError:
+                pass
+        path = os.path.join(sess.dir, name)
+        if not os.path.exists(path):
+            raise FileNotFoundError(name)
+        return path
+
+
+_grow = None
+_grow_lock = threading.Lock()
+
+
+def grow_sessions(cfg):
+    global _grow
+    with _grow_lock:
+        if _grow is None:
+            _grow = GrowSessions(cfg)
+        return _grow
+
+
+def _entry_size(p):
+    if not os.path.isdir(p):
+        try:
+            return os.stat(p).st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, _, files in os.walk(p):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
 def _evict(cfg):
-    """Keep the remux cache under max_cache_gb (oldest first)."""
+    """Keep the remux cache under max_cache_gb (oldest first).
+
+    Counts grow-session directories (.hls) too, but never evicts one that
+    is still running - those are live playback, not cache.
+    """
+    active = set()
+    try:
+        grow = grow_sessions(cfg)
+        with grow.lock:
+            active = {s.dir for s in grow.sessions.values()}
+    except Exception:  # noqa: BLE001 - eviction must never fail playback
+        pass
     files = []
     total = 0
     for name in os.listdir(cfg.yt_cache_dir):
         p = os.path.join(cfg.yt_cache_dir, name)
+        if p in active:
+            continue
         try:
             st = os.stat(p)
         except OSError:
             continue
-        files.append((st.st_mtime, st.st_size, p))
-        total += st.st_size
+        size = _entry_size(p)
+        files.append((st.st_mtime, size, p))
+        total += size
     cap = int(cfg.max_cache_gb * 1024 ** 3)
     if total <= cap:
         return
@@ -205,9 +610,12 @@ def _evict(cfg):
         if total <= cap:
             break
         try:
-            os.unlink(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
             total -= size
-            log.info("evicted cache file %s", os.path.basename(path))
+            log.info("evicted cache %s", os.path.basename(path))
         except OSError:
             pass
 
@@ -326,7 +734,7 @@ def resolve(cfg, target):
 
     Returns dict: {kind: 'file'|'url'|'hls', location, title, description, thumb}
     """
-    info = _fetch_info(target)
+    info = _fetch_info(cfg, target)
     vid = info.get("id") or target
     title = info.get("title") or "YouTube"
     description = (info.get("description") or "")[:600]
@@ -345,6 +753,19 @@ def resolve(cfg, target):
         return {"kind": "url", "location": plan["url"], "title": title,
                 "description": description, "thumb": thumb}
     key = re.sub(r"[^\w-]", "_", str(vid))[:64]
+    # long split-format videos: play while downloading (local growing HLS).
+    # Finished grow sessions double as the cache; short videos keep the
+    # plain remux path (a finished .mp4 is seekable and already proven).
+    dur = info.get("duration") or 0
+    if plan["kind"] in ("remux", "transcode") and dur >= 600:
+        grow = grow_sessions(cfg)
+        sess = grow.get_or_start(key, plan)
+        if sess is not None:
+            # still growing = live-style asset; finished = normal VOD
+            done = grow.is_done(sess)
+            return {"kind": "grow", "location": key, "title": title,
+                    "description": description, "thumb": thumb,
+                    "indefinite": not done}
     path = _ffmpeg_remap(cfg, plan["kind"], plan, info, key)
     return {"kind": "file", "location": path, "title": title,
             "description": description, "thumb": thumb}

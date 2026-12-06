@@ -17,6 +17,7 @@ Routing:
 import logging
 import mimetypes
 import os
+import re
 import ssl
 import threading
 import urllib.parse
@@ -25,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-from . import certs, sites
+from . import certs, sites, youtube
 from .iptv import b64d
 from .pages import Pages
 
@@ -121,6 +122,7 @@ class Handler(BaseHTTPRequestHandler):
             or p.startswith("/ytfile/")
             or p.startswith("/img")
             or (p.startswith("/hls/live/") and not p.endswith("index.m3u8"))
+            or (p.startswith("/hls/yt/") and not p.endswith("index.m3u8"))
         )
         if chatty:
             log.debug("http: %s - %s", line, self.client_address[0])
@@ -322,6 +324,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_hls_seg(q.get("src", ""))
         if path.startswith("/hls/live/"):
             return self._serve_live(path)
+        if path.startswith("/hls/yt/"):
+            return self._serve_yt_grow(path)
 
         # media
         if path == "/media/proxy":
@@ -344,6 +348,8 @@ class Handler(BaseHTTPRequestHandler):
             "/xml/home.xml": lambda: p.home(host),
             "/xml/ytsearch.xml": lambda: p.yt_search_page(host),
             "/xml/ytresults.xml": lambda: p.yt_results(host, q.get("searchTerm", "")),
+            "/xml/ytfeed.xml": lambda: p.yt_feed(
+                host, q.get("which", "subs"), q.get("list", "")),
             "/xml/ytdetail.xml": lambda: p.yt_detail(host, q.get("id", "")),
             "/xml/ytplay.xml": lambda: p.yt_play(host, q.get("id", "")),
             "/xml/tvgroups.xml": lambda: p.tv_groups(host),
@@ -489,6 +495,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, "segment not found")
         except Exception as e:
             log.warning("live request failed: %s", e)
+            return self._send(502, str(e)[:300])
+
+    def _serve_yt_grow(self, path):
+        # /hls/yt/<key>/index.m3u8 or /hls/yt/<key>/seg00001.ts
+        parts = path.strip("/").split("/")
+        if len(parts) != 4 or parts[:2] != ["hls", "yt"]:
+            return self._send(404, "bad path")
+        _, _, key, name = parts
+        if not re.fullmatch(r"[\w-]{1,64}", key):
+            return self._send(404, "bad key")
+        grow = youtube.grow_sessions(self.cfg)
+        try:
+            if name == "index.m3u8":
+                text = grow.playlist(key)
+                return self._send(200, text,
+                                  ctype="application/vnd.apple.mpegurl")
+            seg = grow.segment(key, name)
+            return self._serve_local_file(seg, self.headers.get("Range"),
+                                          default_ctype="video/mp2t")
+        except (FileNotFoundError, ValueError):
+            return self._send(404, "segment not found")
+        except KeyError:
+            return self._send(404, "unknown session")
+        except Exception as e:
+            log.warning("yt grow request failed: %s", e)
             return self._send(502, str(e)[:300])
 
     def _serve_media_proxy(self, src):

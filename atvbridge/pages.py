@@ -5,6 +5,7 @@ work no matter which hijacked app domain the Apple TV used to get here.
 """
 
 import logging
+import re
 import threading
 import urllib.parse
 
@@ -60,6 +61,11 @@ class Pages:
         elif kind == "url":
             media = result["location"]
             asset = "file"
+        elif kind == "grow":
+            # locally generated, still-growing HLS: play while downloading
+            media = self.u(host, f"/hls/yt/{result['location']}/index.m3u8")
+            asset = "hls"
+            indefinite = result.get("indefinite", True)
         else:  # hls
             media = result["location"]
             asset = "hls"
@@ -77,6 +83,10 @@ class Pages:
         u = lambda p: self.u(host, p)
         yt = xmlutil.section(xmlutil.divider("YouTube"), [
             xmlutil.menu_item("Search YouTube", u("/xml/ytsearch.xml")),
+            xmlutil.menu_item("Subscriptions", u("/xml/ytfeed.xml?which=subs")),
+            xmlutil.menu_item("History", u("/xml/ytfeed.xml?which=history")),
+            xmlutil.menu_item("Liked videos", u("/xml/ytfeed.xml?which=liked")),
+            xmlutil.menu_item("My playlists", u("/xml/ytfeed.xml?which=playlists")),
             xmlutil.raw_item("Open video link", "atv.openVideoURL()"),
         ])
         tv = xmlutil.section(xmlutil.divider("Live TV"), [
@@ -109,7 +119,7 @@ class Pages:
 
     def yt_results(self, host, term):
         u = lambda p: self.u(host, p)
-        results = youtube.search(term, limit=24)
+        results = youtube.search(self.cfg, term, limit=24)
         if not results:
             section = xmlutil.section(
                 xmlutil.divider("Results"),
@@ -127,6 +137,52 @@ class Pages:
                 on_play=play,
             ))
         section = xmlutil.section(xmlutil.divider(f'Results for "{term[:40]}"'), items)
+        return self._doc(host, xmlutil.search_results([section]))
+
+    # logged-in feeds (need the cookies.txt - see scripts/extract-youtube-cookies.py)
+    _FEEDS = {
+        "subs": ("Subscriptions", "https://www.youtube.com/feed/subscriptions"),
+        "history": ("History", "https://www.youtube.com/feed/history"),
+        "liked": ("Liked videos",
+                  "https://www.youtube.com/playlist?list=LL"),
+        "playlists": ("My playlists", "https://www.youtube.com/feed/playlists"),
+    }
+
+    def yt_feed(self, host, which, list_id=""):
+        u = lambda p: self.u(host, p)
+        if which == "pl":
+            label = "Playlist"
+            url = f"https://www.youtube.com/playlist?list={list_id}"
+        else:
+            label, url = self._FEEDS.get(which, self._FEEDS["subs"])
+        results = youtube.feed(self.cfg, url, limit=30)
+        if not results:
+            section = xmlutil.section(
+                xmlutil.divider(label),
+                [xmlutil.menu_item(
+                    "Nothing here - login cookies may be missing/stale",
+                    u("/xml/home.xml"))])
+            return self._doc(host, xmlutil.search_results([section]))
+        items = []
+        for r in results:
+            vid = r["id"] or ""
+            if re.fullmatch(r"[\w-]{11}", vid):
+                play = u(f"/xml/ytplay.xml?id={vid}")
+                items.append(xmlutil.poster_item(
+                    r["title"],
+                    u(f"/xml/ytdetail.xml?id={vid}"),
+                    image=r["thumb"],
+                    label2=_dur(r.get("duration")) or r.get("channel") or "",
+                    on_play=play,
+                ))
+            elif vid.startswith("PL") or vid.startswith("UU") or vid.startswith("OL"):
+                # a playlist/channel-ish entry - drill into it
+                items.append(xmlutil.menu_item(
+                    r["title"],
+                    u(f"/xml/ytfeed.xml?which=pl&list={vid}")))
+        if not items:
+            items = [xmlutil.menu_item("No playable entries", u("/xml/home.xml"))]
+        section = xmlutil.section(xmlutil.divider(label), items)
         return self._doc(host, xmlutil.search_results([section]))
 
     def yt_detail(self, host, vid):
