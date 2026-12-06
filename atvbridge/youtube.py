@@ -365,7 +365,8 @@ _FEED_TTL = 60
 
 
 _FEED_DISK = os.path.expanduser("~/.local/share/atvbridge/yt_feed_cache.json")
-_FEED_DISK_TTL = 1800.0
+_FEED_DISK_TTL = 1800.0        # soft: younger than this, serve from disk as-is
+_FEED_DISK_MAX_AGE = 7 * 86400.0  # hard: older than this, never serve
 
 
 def _feed_disk_load():
@@ -378,7 +379,7 @@ def _feed_disk_load():
         now = time.time()
         feeds = data.get("feeds") or {}
         for k, v in feeds.items():
-            if now - v.get("ts", 0) < _FEED_DISK_TTL:
+            if now - v.get("ts", 0) < _FEED_DISK_MAX_AGE:
                 out[k] = (v["ts"], v["items"])
         return out
     except (OSError, ValueError):
@@ -459,6 +460,14 @@ def feed(cfg, url, limit=30):
             _feed_cache.clear()
         _feed_cache[key] = (time.time(), results)
         _feed_disk_save(key, results)
+        return results
+    if disk and disk[1]:
+        # fresh runs came back empty (transient auth/session flake): serve
+        # the last-good disk copy instead of blanking the feed
+        log.warning("feed %s: serving last-good disk copy (age %.0fs)",
+                    url, time.time() - disk[0])
+        _feed_cache[key] = (time.time(), disk[1])
+        return disk[1]
     return results
 
 
@@ -848,6 +857,75 @@ class GrowSessions:
             if not shown:
                 shown = segs[:1]
         return self._render(shown, ended)
+
+    def chain_playlist(self, keys, host, repeats=1, wait=_GROW_FIRST_WAIT):
+        """Combined media playlist stitching several grow sessions back to
+        back (autoplay-next) and/or repeating the sequence (loop).
+
+        The currently-playing (first unfinished) part uses the same seg0
+        gate + lead reveal as playlist(); later parts only appear once the
+        previous part has ended, so no segment is ever referenced before
+        its download reaches it. Segment URLs are absolute (cross-key)."""
+        parts = list(keys) * max(1, int(repeats))
+        entries = []          # (dur, absolute_url)
+        target = 1
+        complete = True
+        for pi, key in enumerate(parts):
+            with self.lock:
+                sess = self.sessions.get(key)
+                if sess is None:
+                    sdir = self.dir_for(key)
+                    if os.path.isdir(sdir) and self._has_endlist(sdir):
+                        sess = _GrowSession(key, sdir, None)
+                        self.sessions[key] = sess
+                    elif pi == 0:
+                        raise KeyError(key)
+                    else:
+                        complete = False
+                        break
+                now = time.time()
+                if now - sess.last_req > _GROW_JOIN_GAP:
+                    sess.highest = None
+                sess.last_req = now
+            try:
+                segs, ended = self._read_playlist(sess, wait if pi == 0 else 0)
+            except RuntimeError:
+                if pi == 0:
+                    raise
+                complete = False
+                break
+            with self.lock:
+                if ended:
+                    shown = segs
+                elif sess.highest is None:
+                    shown = segs[:1]
+                else:
+                    shown = segs[:sess.highest + 1 + _GROW_LEAD]
+                if not shown:
+                    shown = segs[:1]
+            if pi > 0 and entries:
+                entries.append((0.0, "#EXT-X-DISCONTINUITY"))
+            for dur, name in shown:
+                target = max(target, int(math.ceil(dur)))
+                url = f"https://{host}/hls/yt/{key}/{name}"
+                if pi > 0:
+                    url += f"?r={pi}"
+                entries.append((dur, url))
+            if not ended:
+                complete = False
+                break
+        out = ["#EXTM3U", "#EXT-X-VERSION:3",
+               f"#EXT-X-TARGETDURATION:{target}",
+               "#EXT-X-MEDIA-SEQUENCE:0"]
+        for dur, url in entries:
+            if url == "#EXT-X-DISCONTINUITY":
+                out.append(url)
+            else:
+                out.append(f"#EXTINF:{dur:.6f},")
+                out.append(url)
+        if complete and entries:
+            out.append("#EXT-X-ENDLIST")
+        return "\n".join(out) + "\n", complete
 
     @staticmethod
     def _render(shown, ended):

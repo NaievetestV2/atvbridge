@@ -5,10 +5,17 @@ A **PlexConnect-style translation layer** for the **Apple TV 3rd generation**
 LAN and turns any of the ATV's interceptable built-in apps into a media hub:
 
 - 📺 **YouTube** — search, details, and native playback (H.264/HLS via the
-  Apple TV's own player), plus "open video link" for any URL `yt-dlp` supports
-- 📡 **Live TV** — IPTV playlists (default: iptv-org Thailand / News / Sports),
-  with **Channel 3 (TV3 Thailand, "3 HD" / HD33)** pinned to the top of the
-  Thailand group
+  Apple TV's own player), plus "open video link" for any URL `yt-dlp` supports.
+  The detail page offers **Play + Next** (autoplay: the next related video is
+  stitched onto the same stream, since the ATV3 player has no end-of-playback
+  callback) and **Loop**, both also toggleable globally in
+  *Playback settings*. From a phone browser on the LAN, open
+  `http://<PC-IP>/cast` to queue a link for **Play from phone**
+- 📡 **Live TV** — IPTV playlists (default: iptv-org Thailand + a tested Thai
+  mirror playlist / News / Sports), with **Channel 3 (TV3 Thailand,
+  "3 HD" / HD33)** pinned to the top of the Thailand group. Dead upstream
+  channels are hidden (curated list + `scripts/probe-channels.py` health
+  cache) instead of showing broken tiles
 - 🌐 **Websites** — server-side reader mode (text + navigable links), web
   search, and bookmarks — because the ATV3 XML/JS framework has **no HTML or
   webview support at all**

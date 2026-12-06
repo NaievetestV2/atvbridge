@@ -66,6 +66,97 @@ def parse_m3u(text, source_label=""):
 # Thairath TV is 32 and must not be confused with it.
 CH3_RE = re.compile(r"^(3\s*HD|channel\s*3\b|ch\.?\s*3\b|tv3\b)", re.I)
 
+# Verified-working replacements for playlist URLs that died upstream
+# (iptv-org th.m3u entries on dead CDNs). Sourced from the tested
+# huakwan/iptv Thai playlist and probe-verified through our own proxy.
+# Keyed by lowercase tvg-id; re-check before extending.
+URL_OVERRIDES = {
+    "one31.th@sd": "https://live-us1.thaimomo.com/live-as/chone-2/playlist.m3u8",
+    "channel5.th@sd": "https://nodelive.thaitv5hd.com/hls/tv5hdlive-for-thaitv5hdcom/stream_1.m3u8",
+    "channel7.th@sd": "https://live-cdn.ch7.com/out/v1/eafeb02c55b64a15b278b1e66c7fc776/playlist.m3u8",
+    "gmm25.th@sd": "https://live-us1.thaimomo.com/live-as/chgmmchannel-2/playlist.m3u8",
+    "true4u.th@sd": "https://live-us1.thaimomo.com/live-as/chTrue4u-2/playlist.m3u8",
+    "workpointtv.th@sd": "https://live-us1.thaimomo.com/live-as/chworkpointt-2/playlist.m3u8",
+}
+
+# Fallback by normalized channel-name prefix (letters/digits only), for
+# entries whose tvg-id does not match the table above.
+NAME_OVERRIDES = {
+    "one31": URL_OVERRIDES["one31.th@sd"],
+    "channel5": URL_OVERRIDES["channel5.th@sd"],
+    "channel7": URL_OVERRIDES["channel7.th@sd"],
+    "gmm25": URL_OVERRIDES["gmm25.th@sd"],
+    "true4u": URL_OVERRIDES["true4u.th@sd"],
+    "workpointtv": URL_OVERRIDES["workpointtv.th@sd"],
+    "workpoint": URL_OVERRIDES["workpointtv.th@sd"],
+}
+
+# Channels confirmed dead upstream on 2026-12-06 (404 dead CDN / 403 for
+# every UA / connect timeout). Hidden from the ATV lists instead of leaving
+# broken entries; delete a line here if the channel comes back upstream.
+DEAD_TVG_IDS = {
+    "altv.th@sd",                      # byteark 403
+    "cartoonnetworkasia.sg@thailand",  # connection refused
+    "dramachannel.th@sd",              # v2h-cdn 404 (CDN gone)
+    "etv.th@sd",                       # connect timeout
+    "jkn18.th@sd",                     # v2h-cdn 404
+    "laothaitv.us@sd",                 # malimarcdn 403
+    "mangorn.th@sd",                   # connect timeout
+    "mayachannel.th@sd",               # connect timeout
+    "nattv.us@sd",                     # malimarcdn 403
+    "policetv.th@sd",                  # 404
+    "stouchannel.th@sd",               # connect timeout
+    "thaiban83.th@sd",                 # v2h-cdn 404
+    "tnn16.th@sd",                     # v2h-cdn 404
+    "zeenung.th@sd",                   # geo/connect fail (amagi)
+    "dopachannel.th@sd",               # connect timeout
+}
+
+
+def _norm_name(name):
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def load_health_dead(cfg):
+    """Tvg-ids recorded dead by scripts/probe-channels.py (data_dir/
+    iptv_health.json). Editable without a code change; re-running the
+    probe script refreshes it."""
+    try:
+        with open(os.path.join(cfg.data_dir, "iptv_health.json")) as f:
+            data = json.load(f)
+        dead = data.get("dead") or {}
+        return {str(k).strip().lower() for k in dead}
+    except (OSError, ValueError):
+        return set()
+
+
+def apply_channel_fixes(channels, dead_extra=()):
+    """Drop confirmed-dead channels, swap dead URLs for verified ones, and
+    remove exact duplicates. Applied on disk load and after every refresh,
+    so playlist updates cannot resurrect dead entries."""
+    dead = DEAD_TVG_IDS | set(dead_extra)
+    out, seen = [], set()
+    for ch in channels:
+        tid = (ch.get("tvg_id") or "").strip().lower()
+        if tid in dead:
+            continue
+        url = URL_OVERRIDES.get(tid)
+        if not url:
+            nn = _norm_name(ch.get("name"))
+            for pref, u in NAME_OVERRIDES.items():
+                if nn.startswith(pref):
+                    url = u
+                    break
+        if url and ch.get("url") != url:
+            ch = dict(ch)
+            ch["url"] = url
+        key = (tid, ch.get("url"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(ch)
+    return out
+
 
 def _ch3_sort_key(ch):
     if CH3_RE.match(ch["name"]) or ch["tvg_id"].lower().startswith("3hd"):
@@ -89,8 +180,10 @@ class IPTV:
             with open(self.cfg.iptv_cache_file) as f:
                 data = json.load(f)
             # drop entries from older cache formats (missing fields force a refresh)
-            self.channels = [c for c in data.get("channels", [])
-                             if "source" in c and "name" in c and "url" in c]
+            loaded = [c for c in data.get("channels", [])
+                      if "source" in c and "name" in c and "url" in c]
+            self.channels = apply_channel_fixes(
+                loaded, dead_extra=load_health_dead(self.cfg))
             self.loaded_at = data.get("loaded_at", 0)
             log.info("iptv: loaded %d channels from disk cache", len(self.channels))
         except (OSError, ValueError):
@@ -127,7 +220,8 @@ class IPTV:
 
     def _do_refresh(self):
         channels = []
-        for url in self.cfg.iptv_playlists:
+        seen_tid = {}  # tvg-id -> playlist index; first source wins
+        for idx, url in enumerate(self.cfg.iptv_playlists):
             label = self._source_label(url)
             try:
                 r = requests.get(
@@ -136,10 +230,23 @@ class IPTV:
                 )
                 r.raise_for_status()
                 got = parse_m3u(r.text, source_label=label)
-                channels.extend(got)
-                log.info("iptv: %s -> %d channels", label, len(got))
+                kept = []
+                for ch in got:
+                    # later sources (e.g. huakwan th.m3u) only contribute
+                    # channels the earlier sources do not have; dead URLs in
+                    # the first source are repaired by URL_OVERRIDES below.
+                    tid = (ch.get("tvg_id") or "").strip().lower()
+                    if tid and seen_tid.get(tid, idx) != idx:
+                        continue
+                    if tid:
+                        seen_tid.setdefault(tid, idx)
+                    kept.append(ch)
+                channels.extend(kept)
+                log.info("iptv: %s -> %d channels (%d new)", label, len(got), len(kept))
             except Exception as e:
                 log.warning("iptv: failed to load %s: %s", url, e)
+        channels = apply_channel_fixes(
+            channels, dead_extra=load_health_dead(self.cfg))
         if channels:
             with self.lock:
                 self.channels = channels
@@ -213,6 +320,11 @@ class IPTV:
         # relative URIs must resolve against the FINAL url (redirects), and a
         # master playlist's non-comment lines are variant playlists -> proxy,
         # while a media playlist's are segments -> seg
+        if "#EXTM3U" not in r.text[:500] and "#EXTINF" not in r.text \
+                and "#EXT-X-" not in r.text:
+            # geo-block / error pages served with HTTP 200 (plain text)
+            raise ValueError("upstream did not return a playlist: "
+                             + r.text[:120].replace("\n", " "))
         is_master = "#EXT-X-STREAM-INF" in r.text or "#EXT-X-MEDIA:" in r.text
         return self.rewrite_playlist(r.text, r.url, host, is_master=is_master)
 
@@ -238,6 +350,10 @@ class IPTV:
             else:
                 absu = urllib.parse.urljoin(base_url, s)
                 out.append(target(absu, playlist=is_master))
+        if not any(l.startswith("#EXTM3U") for l in out):
+            # headerless segment lists exist upstream; the ATV parser
+            # requires the EXTM3U tag - synthesize a minimal header
+            out = ["#EXTM3U", "#EXT-X-VERSION:3"] + out
         return "\n".join(out) + "\n"
 
     def fetch_segment(self, url, range_header=None):
@@ -270,23 +386,56 @@ class LiveSessions:
                 self._evict_for_new()
                 sess = self._start(key, url)
             sess["last"] = time.time()
+        return self._await_ready(
+            sess, key, wait,
+            lambda transcode: self._restart(key, url, transcode))
+
+    def chain_playlist(self, inputs, wait=30):
+        """HLS session playing several inputs back-to-back (autoplay-next /
+        loop): ffmpeg concat demuxer -> local HLS, keys are content-derived
+        so repeat plays reuse the session. Returns the session key."""
+        key = hashlib.sha1(
+            ("chain:\n" + "\n".join(inputs)).encode("utf-8")).hexdigest()[:16]
+        with self.lock:
+            sess = self.sessions.get(key)
+            if sess is None or not os.path.isdir(sess["dir"]):
+                self._evict_for_new()
+                sess = self._start_chain(key, inputs)
+            sess["last"] = time.time()
+        self._await_ready(
+            sess, key, wait,
+            lambda transcode: self._restart_chain(key, inputs, transcode))
+        return key
+
+    def _restart(self, key, url, transcode):
+        with self.lock:
+            old = self.sessions.get(key)
+            if old:
+                self._kill(old)
+            return self._start(key, url, transcode=transcode)
+
+    def _restart_chain(self, key, inputs, transcode):
+        with self.lock:
+            old = self.sessions.get(key)
+            if old:
+                self._kill(old)
+            return self._start_chain(key, inputs, transcode=transcode)
+
+    def _await_ready(self, sess, key, wait, restart):
         path = os.path.join(sess["dir"], "index.m3u8")
         deadline = time.time() + wait
         while time.time() < deadline:
             if os.path.exists(path) and os.path.getsize(path) > 0:
                 with open(path) as f:
-                    text = f.read()
-                # segment file names stay relative -> ATV resolves against our URL
-                return text
+                    return f.read()
             if sess["proc"].poll() is not None and sess["proc"].returncode != 0:
                 if not sess.get("retried"):
                     sess["retried"] = True
-                    with self.lock:
-                        self._kill(sess)
-                        sess = self._start(key, url, transcode=True)
-                        sess["retried"] = True
-                else:
-                    raise RuntimeError("stream failed: " + (sess.get("err") or "ffmpeg error")[-300:])
+                    sess = restart(transcode=True)
+                    sess["retried"] = True
+                    path = os.path.join(sess["dir"], "index.m3u8")
+                    continue
+                raise RuntimeError("stream failed: " + (sess.get("err") or "ffmpeg error")[-300:])
             time.sleep(0.3)
         if os.path.exists(path):
             with open(path) as f:
@@ -331,6 +480,50 @@ class LiveSessions:
                                 text=True)
         sess = {"dir": sdir, "proc": proc, "last": time.time(),
                 "retried": transcode, "url": url}
+        with self.lock:
+            self.sessions[key] = sess
+        return sess
+
+    def _start_chain(self, key, inputs, transcode=False):
+        """ffmpeg concat of several inputs (local files or http(s) URLs)
+        remuxed to HLS. Copy first; the caller retries transcoded."""
+        sdir = os.path.join(self.cfg.data_dir, "live", key)
+        shutil.rmtree(sdir, ignore_errors=True)
+        os.makedirs(sdir, exist_ok=True)
+        list_path = os.path.join(sdir, "inputs.txt")
+        with open(list_path, "w") as f:
+            for inp in inputs:
+                f.write("file '%s'\n" % str(inp).replace("'", "'\\''"))
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error", "-nostdin",
+            "-protocol_whitelist", "file,http,https,tcp,tls",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+        ]
+        if transcode:
+            # normalize: concat filter needs identical params; scale/pad
+            cmd += [
+                "-filter_complex",
+                "[0:v]scale=1280:-2:force_original_aspect_ratio=decrease,"
+                "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v]",
+                "-map", "[v]", "-map", "0:a:0?",
+                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                "-c:a", "aac", "-b:a", "96k",
+            ]
+        else:
+            cmd += ["-c", "copy"]
+        cmd += [
+            "-user_agent", self.cfg.iptv_user_agent,
+            "-f", "hls", "-hls_time", "4", "-hls_list_size", "10",
+            "-hls_flags", "delete_segments+append_list+omit_endlist+independent_segments",
+            "-hls_segment_filename", os.path.join(sdir, "seg%05d.ts"),
+            os.path.join(sdir, "index.m3u8"),
+        ]
+        log.info("live chain: starting %s (%d inputs, %s)",
+                 key, len(inputs), "transcode" if transcode else "copy")
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+        sess = {"dir": sdir, "proc": proc, "last": time.time(),
+                "retried": transcode, "url": None, "inputs": list(inputs)}
         with self.lock:
             self.sessions[key] = sess
         return sess

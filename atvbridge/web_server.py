@@ -14,14 +14,17 @@ Routing:
   anything else   application.js (entry path differs per hijacked app)
 """
 
+import json
 import logging
 import mimetypes
 import os
 import re
 import ssl
 import threading
+import time
 import urllib.parse
 from collections import OrderedDict
+from html import escape as htmlesc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -297,6 +300,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/log":
             return self._send(204, b"")
 
+        # phone "cast": a phone browser on the LAN queues a link here and
+        # the ATV plays it from the "Play from phone" menu (the ATV3 has no
+        # cast/AirPlay-receiver API we can implement, this is the LAN queue)
+        if path == "/cast":
+            return self._serve_cast(q)
+
         # ATV XML screens
         if path.startswith("/xml/"):
             return self._serve_page(path, q)
@@ -324,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_hls_seg(q.get("src", ""))
         if path.startswith("/hls/live/"):
             return self._serve_live(path)
+        if path == "/hls/ytchain.m3u8":
+            return self._serve_ytchain(q)
         if path.startswith("/hls/yt/"):
             return self._serve_yt_grow(path)
 
@@ -351,7 +362,12 @@ class Handler(BaseHTTPRequestHandler):
             "/xml/ytfeed.xml": lambda: p.yt_feed(
                 host, q.get("which", "subs"), q.get("list", "")),
             "/xml/ytdetail.xml": lambda: p.yt_detail(host, q.get("id", "")),
-            "/xml/ytplay.xml": lambda: p.yt_play(host, q.get("id", "")),
+            "/xml/ytplay.xml": lambda: p.yt_play(
+                host, q.get("id", ""), q.get("autoplay"), q.get("loop")),
+            "/xml/playback.xml": lambda: p.playback_page(host),
+            "/xml/playtoggle.xml": lambda: p.play_toggle(host, q.get("which", "")),
+            "/xml/cast.xml": lambda: p.cast_page(host),
+            "/xml/castclear.xml": lambda: p.cast_clear(host),
             "/xml/tvgroups.xml": lambda: p.tv_groups(host),
             "/xml/tvchannels.xml": lambda: p.tv_channels(host, q.get("group", "")),
             "/xml/tvplay.xml": lambda: p.tv_play(host, q.get("src", ""), q.get("name", "Live TV")),
@@ -521,6 +537,56 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log.warning("yt grow request failed: %s", e)
             return self._send(502, str(e)[:300])
+
+    def _serve_ytchain(self, q):
+        keys = [k for k in (q.get("keys", "").split(",")) if k]
+        if not keys or len(keys) > 4 or not all(
+                re.fullmatch(r"[\w-]{1,64}", k) for k in keys):
+            return self._send(400, "bad keys")
+        try:
+            repeat = max(1, min(5, int(q.get("repeat", "1"))))
+        except ValueError:
+            repeat = 1
+        grow = youtube.grow_sessions(self.cfg)
+        try:
+            text, _complete = grow.chain_playlist(keys, self.host, repeats=repeat)
+            return self._send(200, text,
+                              ctype="application/vnd.apple.mpegurl")
+        except KeyError:
+            return self._send(404, "unknown session")
+        except Exception as e:
+            log.warning("ytchain request failed: %s", e)
+            return self._send(502, str(e)[:300])
+
+    def _serve_cast(self, q):
+        """Phone-browser page (http://<PC-IP>/cast): queue a video link for
+        the ATV's "Play from phone" menu."""
+        url = (q.get("url", "") or "").strip()
+        head = ("<meta name='viewport' content='width=device-width'>"
+                "<title>ATVBridge cast</title>"
+                "<body style='font-family:sans-serif;margin:20px'>"
+                "<h2>Cast to Apple TV (ATVBridge)</h2>")
+        form = ("<form method='get' action='/cast'>"
+                "<input name='url' style='width:95%;font-size:16px' "
+                "placeholder='Paste a YouTube or video link'>"
+                "<p><button style='font-size:16px'>Send to TV</button></p>"
+                "</form><p>Then on the TV open: Play from phone (cast).</p>")
+        if url:
+            if url.startswith(("http://", "https://")) and len(url) < 2000:
+                try:
+                    with open(os.path.join(self.cfg.data_dir, "cast.json"), "w") as f:
+                        json.dump({"url": url, "ts": time.time()}, f)
+                    body = (head + "<p><b>Queued:</b> " + htmlesc(url[:200]) +
+                            "</p><p>On the TV open <b>Play from phone</b> "
+                            "in the YouTube section.</p>" + form + "</body>")
+                    return self._send(200, body, ctype="text/html; charset=utf-8")
+                except OSError as e:
+                    return self._send(500, f"cannot queue: {e}")
+            body = (head + "<p>Please paste a full http(s) link.</p>" +
+                    form + "</body>")
+            return self._send(200, body, ctype="text/html; charset=utf-8")
+        return self._send(200, head + form + "</body>",
+                          ctype="text/html; charset=utf-8")
 
     def _serve_media_proxy(self, src):
         try:

@@ -4,7 +4,9 @@ Every page is built against the Host header of the current request, so URLs
 work no matter which hijacked app domain the Apple TV used to get here.
 """
 
+import json
 import logging
+import os
 import re
 import threading
 import urllib.parse
@@ -16,6 +18,46 @@ from .iptv import b64d, b64e
 log = logging.getLogger("atvbridge.pages")
 
 VERSION = "1.0.0"
+
+
+# ---------- playback preferences + phone-cast queue (persisted in data_dir) ----------
+
+def _playback_path(cfg):
+    return os.path.join(cfg.data_dir, "playback.json")
+
+
+def playback_state(cfg):
+    try:
+        with open(_playback_path(cfg)) as f:
+            d = json.load(f)
+        return {"autoplay": bool(d.get("autoplay")), "loop": bool(d.get("loop"))}
+    except (OSError, ValueError):
+        return {"autoplay": False, "loop": False}
+
+
+def save_playback_state(cfg, state):
+    try:
+        with open(_playback_path(cfg), "w") as f:
+            json.dump(state, f)
+    except OSError as e:
+        log.warning("cannot save playback state: %s", e)
+
+
+def cast_queue_path(cfg):
+    return os.path.join(cfg.data_dir, "cast.json")
+
+
+def cast_state(cfg):
+    try:
+        with open(cast_queue_path(cfg)) as f:
+            d = json.load(f)
+        url = (d.get("url") or "").strip()
+        return url or None
+    except (OSError, ValueError):
+        return None
+
+
+_YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/shorts/)([\w-]{11})")
 
 
 def _dur(seconds):
@@ -67,6 +109,16 @@ class Pages:
             media = self.u(host, f"/hls/yt/{result['location']}/index.m3u8")
             asset = "hls"
             indefinite = result.get("indefinite", True)
+        elif kind == "chain":
+            # stitched grow-HLS playlist (autoplay-next / loop)
+            media = result["location"]
+            asset = "hls"
+            indefinite = result.get("indefinite", True)
+        elif kind == "livechain":
+            # ffmpeg concat session (file/url parts, autoplay-next / loop)
+            media = self.u(host, f"/hls/live/{result['location']}/index.m3u8")
+            asset = "hls"
+            indefinite = True
         else:  # hls
             media = result["location"]
             asset = "hls"
@@ -88,6 +140,8 @@ class Pages:
             xmlutil.menu_item("History", u("/xml/ytfeed.xml?which=history")),
             xmlutil.menu_item("Liked videos", u("/xml/ytfeed.xml?which=liked")),
             xmlutil.menu_item("My playlists", u("/xml/ytfeed.xml?which=playlists")),
+            xmlutil.menu_item("Playback settings (autoplay/loop)", u("/xml/playback.xml")),
+            xmlutil.menu_item("Play from phone (cast)", u("/xml/cast.xml")),
             xmlutil.raw_item("Open video link", "atv.openVideoURL()"),
         ])
         tv = xmlutil.section(xmlutil.divider("Live TV"), [
@@ -216,7 +270,10 @@ class Pages:
             # watch page was rate-limited or opened cold - oEmbed still works
             meta = youtube.oembed_meta(vid) or meta
         bottom = ""
+        extra = []
         if rel:
+            extra.append(("autoplay", "Play + Next",
+                          u(f"/xml/ytplay.xml?id={vid}&autoplay=1")))
             items = "".join(
                 xmlutil.shelf_video(
                     r["title"],
@@ -228,6 +285,7 @@ class Pages:
                 for r in rel
             )
             bottom = xmlutil.bottom_shelf("relatedShelf", items)
+        extra.append(("loop", "Loop", u(f"/xml/ytplay.xml?id={vid}&loop=1")))
         return self._doc(host, xmlutil.item_detail(
             f"yt-{vid}",
             title=meta.get("title") or "YouTube video",
@@ -237,14 +295,18 @@ class Pages:
             play_url=u(f"/xml/ytplay.xml?id={vid}"),
             footnote=f"youtube.com/watch?v={vid}",
             bottom=bottom,
+            extra_buttons=extra,
         ))
 
-    def yt_play(self, host, vid):
+    def yt_play(self, host, vid, autoplay=None, loop=None):
         # Resolve in a worker with a bounded wait. First play of a long
         # video can mean downloading 100+ MB before the player page can be
         # built; an unbounded handler starves the ATV's XHR until it gives
         # up with "HTTP 0". After 100s show a preparing dialog instead - the
         # download keeps running and the retry hits the cache instantly.
+        state = playback_state(self.cfg)
+        want_autoplay = state["autoplay"] if autoplay is None else autoplay == "1"
+        want_loop = state["loop"] if loop is None else loop == "1"
         box = {}
 
         def work():
@@ -260,6 +322,11 @@ class Pages:
         # when a first-time remux/grow start pushed past it
         t.join(100)
         if "ok" in box:
+            if want_autoplay or want_loop:
+                chained = self._chained_player(host, vid, box["ok"],
+                                               want_autoplay, want_loop)
+                if chained is not None:
+                    return self._doc(host, self._player(host, chained))
             return self._doc(host, self._player(host, box["ok"]))
         if "err" in box:
             log.warning("ytplay %s failed: %s", vid, box["err"])
@@ -271,6 +338,142 @@ class Pages:
             "This video is large and is downloading in the background - "
             "progress is saved between attempts. Press Play again in a few "
             "minutes; it will start as soon as the download finishes."))
+
+    def _resolve_bounded(self, vid, wait=25):
+        box = {}
+
+        def work():
+            try:
+                box["ok"] = youtube.resolve(self.cfg, vid)
+            except Exception as e:  # noqa: BLE001
+                box["err"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(wait)
+        return box.get("ok")
+
+    def _chained_player(self, host, vid, cur, autoplay, loop):
+        """Build an autoplay-next / loop player result, or None to fall back
+        to plain play. The ATV3 player has no end-of-playback callback, so
+        chaining happens at the stream level: grow-HLS parts are stitched
+        into one media playlist; file/url parts go through an ffmpeg
+        concat->HLS session."""
+        try:
+            parts = [cur]
+            if autoplay:
+                rel = youtube.related(self.cfg, vid, limit=5)
+                if not rel:
+                    return None
+                nxt = self._resolve_bounded(rel[0]["id"], wait=25)
+                if nxt is None:
+                    log.info("ytplay %s: next video not ready in time, "
+                             "playing single", vid)
+                    return None
+                parts.append(nxt)
+            repeats = 3 if loop else 1
+            suffix = ""
+            if autoplay and len(parts) > 1:
+                suffix += " + up next"
+            if loop:
+                suffix += " (loop)"
+            base = {"title": (cur.get("title") or "Playback") + suffix,
+                    "description": cur.get("description") or "",
+                    "thumb": cur.get("thumb")}
+            if all(p["kind"] == "grow" for p in parts):
+                keys = [p["location"] for p in parts]
+                grow = youtube.grow_sessions(self.cfg)
+                _, complete = grow.chain_playlist(keys, host, repeats=repeats)
+                url = self.u(host, "/hls/ytchain.m3u8?keys="
+                             + ",".join(keys) + f"&repeat={repeats}")
+                return {"kind": "chain", "location": url,
+                        "indefinite": not complete, **base}
+            if self.sessions is None:
+                return None
+            inputs = []
+            for p in parts:
+                if p["kind"] in ("file", "url"):
+                    inputs.append(p["location"])
+                else:
+                    # mixed grow/hls/live parts cannot be ffmpeg-stitched
+                    # reliably while still growing - plain play instead
+                    return None
+            if loop:
+                inputs = inputs * 3
+            key = self.sessions.chain_playlist(inputs)
+            return {"kind": "livechain", "location": key, **base}
+        except Exception as e:  # noqa: BLE001 - fallback to plain play
+            log.info("chained play unavailable for %s: %s", vid, e)
+            return None
+
+    # ---------- playback settings + phone cast ----------
+
+    def playback_page(self, host):
+        u = lambda p: self.u(host, p)
+        st = playback_state(self.cfg)
+
+        def mark(v):
+            return "ON" if v else "OFF"
+
+        items = [
+            xmlutil.menu_item(f"Autoplay next: {mark(st['autoplay'])}",
+                            u("/xml/playtoggle.xml?which=autoplay")),
+            xmlutil.menu_item(f"Loop: {mark(st['loop'])}",
+                            u("/xml/playtoggle.xml?which=loop")),
+            xmlutil.menu_item("Play from phone (cast)", u("/xml/cast.xml")),
+            xmlutil.menu_item("Home", u("/xml/home.xml")),
+        ]
+        note = xmlutil.section(xmlutil.divider("Playback"), [xmlutil.menu_item(
+            "Autoplay/loop take effect on the next Play",
+            u("/xml/home.xml"))])
+        return self._doc(host, xmlutil.list_page(
+            "Playback settings",
+            [xmlutil.section(xmlutil.divider("Toggles"), items), note],
+            header_image=u("/static/img/icon.png")))
+
+    def play_toggle(self, host, which):
+        if which not in ("autoplay", "loop"):
+            which = "autoplay"
+        st = playback_state(self.cfg)
+        st[which] = not st[which]
+        save_playback_state(self.cfg, st)
+        log.info("playback toggle %s -> %s", which, st[which])
+        return self.playback_page(host)
+
+    def cast_page(self, host):
+        u = lambda p: self.u(host, p)
+        url = cast_state(self.cfg)
+        if not url:
+            section = xmlutil.section(xmlutil.divider("Phone cast"), [
+                xmlutil.menu_item(
+                    "Nothing queued - on your phone open http://<this-PC-IP>/cast",
+                    u("/xml/home.xml"))])
+            return self._doc(host, xmlutil.list_page(
+                "Play from phone", [section],
+                header_image=u("/static/img/icon.png")))
+        m = _YT_ID_RE.search(url)
+        if m:
+            play = u(f"/xml/ytplay.xml?id={m.group(1)}")
+            label = "Play YouTube video from phone"
+        else:
+            play = u("/xml/tryplay.xml?src=" + b64e(url))
+            label = "Play link from phone: " + _host_label(url)
+        items = [
+            xmlutil.menu_item(label[:90], play),
+            xmlutil.menu_item("Clear queued link", u("/xml/castclear.xml")),
+            xmlutil.menu_item("Home", u("/xml/home.xml")),
+        ]
+        return self._doc(host, xmlutil.list_page(
+            "Play from phone",
+            [xmlutil.section(xmlutil.divider("Queued"), items)],
+            header_image=u("/static/img/icon.png")))
+
+    def cast_clear(self, host):
+        try:
+            os.remove(cast_queue_path(self.cfg))
+        except OSError:
+            pass
+        return self.cast_page(host)
 
     # ---------- live TV ----------
 

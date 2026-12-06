@@ -123,17 +123,25 @@ def scrolling_text(page_id, title, text, buttons=()):
 
 
 def item_detail(page_id, title, summary, image=None, subtitle=None, play_url=None,
-                footnote=None, bottom=""):
+                footnote=None, bottom="", extra_buttons=()):
     sub = f"<subtitle>{esc(subtitle)}</subtitle>" if subtitle else ""
     img = f'<image style="moviePoster">{esc(image)}</image>' if image else ""
     fn = f"<footnote>{esc(footnote)}</footnote>" if footnote else ""
     buttons = ""
+    all_btns = []
     if play_url:
+        all_btns.append(("play", "Play", play_url))
+    for bid, btitle, burl in extra_buttons:
+        all_btns.append((bid, btitle, burl))
+    if all_btns:
+        items = "".join(
+            f'<actionButton id="{esc(bid)}" onSelect="{attr(js_load(burl))}">'
+            f"<title>{esc(btitle)}</title></actionButton>"
+            for bid, btitle, burl in all_btns
+        )
         buttons = (
-            "<centerShelf><shelf id=\"centerShelf\" columnCount=\"2\" center=\"true\"><sections><shelfSection><items>"
-            f'<actionButton id="play" onSelect="{attr(js_load(play_url))}">'
-            "<title>Play</title><image>resource://Play.png</image>"
-            "<focusedImage>resource://PlayFocused.png</focusedImage></actionButton>"
+            f'<centerShelf><shelf id="centerShelf" columnCount="{len(all_btns)}" center="true"><sections><shelfSection><items>'
+            f"{items}"
             "</items></shelfSection></sections></shelf></centerShelf>"
         )
     return (
