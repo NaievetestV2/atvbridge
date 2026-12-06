@@ -168,9 +168,9 @@ class Pages:
         log.info("ytplay %s still preparing after 45s", vid)
         return self._doc(host, xmlutil.dialog(
             "Preparing video",
-            "This video is being downloaded (first play only - long videos "
-            "can take a few minutes). Press Play again in a minute: it will "
-            "start instantly once ready."))
+            "This video is large and is downloading in the background - "
+            "progress is saved between attempts. Press Play again in a few "
+            "minutes; it will start as soon as the download finishes."))
 
     # ---------- live TV ----------
 

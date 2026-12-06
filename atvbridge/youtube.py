@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import requests
 import subprocess
 import threading
 import time
@@ -149,6 +150,12 @@ def _pick(info):
     if not videos:
         raise RuntimeError("no playable formats found")
     videos = cap720(videos)
+    # very long videos have to be fully downloaded (split streams), so halve
+    # the payload above 45 minutes: 480p is still fine on an ATV and the
+    # first play finishes in roughly half the time
+    if (info.get("duration") or 0) > 2700:
+        small = [f for f in videos if 0 < h(f) <= 480]
+        videos = small or videos
 
     def vid_score(f):
         avc = 2 if f.get("vcodec", "").startswith("avc1") else 0
@@ -205,8 +212,57 @@ def _evict(cfg):
             pass
 
 
+def _fetch_to(url, dest, ua):
+    """Stream url into dest with resume support.
+
+    Partial data lives in dest.part and survives retries and service
+    restarts: the next attempt continues with an HTTP Range request instead
+    of starting the whole download over. Returns the final size.
+    """
+    tmp = dest + ".part"
+    start = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    headers = {"User-Agent": ua}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    log.info("dl: %s%s", os.path.basename(dest),
+             f" (resuming at {start})" if start else "")
+    resp = requests.get(url, headers=headers, stream=True, timeout=(10, 60))
+    if resp.status_code == 206:
+        mode = "ab"
+        total = None
+        cr = resp.headers.get("Content-Range") or ""
+        if "/" in cr:
+            try:
+                total = int(cr.rsplit("/", 1)[1])
+            except ValueError:
+                total = None
+    elif resp.status_code == 200:
+        mode = "wb"  # server ignored the Range header: restart from zero
+        start = 0
+        try:
+            total = int(resp.headers.get("Content-Length") or 0) or None
+        except ValueError:
+            total = None
+    else:
+        raise RuntimeError(f"download HTTP {resp.status_code}")
+    with resp:
+        with open(tmp, mode) as f:
+            for chunk in resp.iter_content(256 * 1024):
+                if chunk:
+                    f.write(chunk)
+    size = os.path.getsize(tmp)
+    if total is not None and size < total:
+        raise RuntimeError(f"download stopped early ({size}/{total} bytes)")
+    if total is not None and size > total:
+        os.unlink(tmp)  # corrupt/mismatched resume: start over next time
+        raise RuntimeError("download corrupt - restarting")
+    os.replace(tmp, dest)
+    log.info("dl: %s complete (%d bytes)", os.path.basename(dest), size)
+    return size
+
+
 def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
-    """Download/remux (or transcode) into the cache. Returns local file path."""
+    """Download (resumable) then remux/transcode locally into the cache."""
     out = _cache_path(cfg, cache_key)
     if os.path.exists(out) and os.path.getsize(out) > 0:
         return out
@@ -214,29 +270,37 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
     with _ffmpeg_lock:
         if os.path.exists(out) and os.path.getsize(out) > 0:
             return out
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"]
-        cmd += ["-user_agent", cfg.iptv_user_agent]
-        # abort a stalled transfer after 60s (microseconds) instead of
-        # holding the global remux lock for the full 30-minute timeout
-        stall = ["-rw_timeout", "60000000"]
+        ua = cfg.iptv_user_agent
+        made = []
         if plan["kind"] in ("remux", "transcode"):
-            cmd += stall + ["-i", plan["video_url"]]
+            v = os.path.join(cfg.yt_cache_dir, cache_key + ".v.mp4")
+            _fetch_to(plan["video_url"], v, ua)
+            made.append(v)
+            inputs = ["-i", v]
             if plan.get("audio_url"):
-                cmd += stall + ["-i", plan["audio_url"], "-map", "0:v:0", "-map", "1:a:0"]
+                a = os.path.join(cfg.yt_cache_dir, cache_key + ".a.m4a")
+                _fetch_to(plan["audio_url"], a, ua)
+                made.append(a)
+                inputs += ["-i", a, "-map", "0:v:0", "-map", "1:a:0"]
             if plan["kind"] == "remux":
-                cmd += ["-c", "copy"]
+                inputs += ["-c", "copy"]
             else:
-                cmd += [
+                inputs += [
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                     "-c:a", "aac", "-b:a", "128k",
                 ]
         else:
-            cmd += stall + ["-i", plan["url"], "-c", "copy"]
+            src = os.path.join(cfg.yt_cache_dir, cache_key + ".src")
+            _fetch_to(plan["url"], src, ua)
+            made.append(src)
+            inputs = ["-i", src, "-c", "copy"]
+        # everything is a local file now: no network options, no stalls
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin"] + inputs
         cmd += ["-movflags", "+faststart", "-f", "mp4", tmp]
-        log.info("ffmpeg %s: %s", plan["kind"], cache_key)
+        log.info("ffmpeg %s: %s (local)", plan["kind"], cache_key)
         t0 = time.monotonic()
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         except subprocess.TimeoutExpired:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -247,7 +311,12 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise RuntimeError("ffmpeg failed: " + (proc.stderr or "")[-400:])
-    os.replace(tmp, out)
+        os.replace(tmp, out)  # inside the lock: waiters see a complete file
+        for p in made:  # intermediates only needed until the final exists
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
     _evict(cfg)
     return out
 
