@@ -255,7 +255,10 @@ class Pages:
 
         t = threading.Thread(target=work, daemon=True)
         t.start()
-        t.join(45)
+        # 100s (was 45) - long videos resolve through the instant grow-HLS path
+        # (~5s); the old bound false-positived into the "Preparing video" dialog
+        # when a first-time remux/grow start pushed past it
+        t.join(100)
         if "ok" in box:
             return self._doc(host, self._player(host, box["ok"]))
         if "err" in box:
