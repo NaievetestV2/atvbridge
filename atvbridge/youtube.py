@@ -16,6 +16,7 @@ import re
 import shutil
 import requests
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -52,12 +53,71 @@ def _run(cmd, timeout=120):
 
 
 def _cookie_args(cfg):
-    """['--cookies', path] when a cookies.txt exists (logged-in YouTube:
-    subscriptions feed, mixes, age-restricted videos)."""
+    """['--cookies', path] for VIDEO extraction (search, watch pages).
+
+    Uses an auth-stripped copy of the jar: yt-dlp treats LOGIN_INFO plus any
+    SAPISID-family cookie as "logged in" and then walks its authenticated
+    player clients (tv_samsung/web_embedded/web) which return no formats on
+    this setup - unauthenticated sessions use visionos, which does. The
+    stripped copy keeps the bot-check/consent cookies, so YouTube still
+    serves formats. Feeds need the login and use _feed_cookie_args().
+    """
     path = getattr(cfg, "yt_cookies", "") if cfg is not None else ""
-    if path and os.path.isfile(path):
-        return ["--cookies", path]
-    return []
+    if not path or not os.path.isfile(path):
+        return []
+    guest = _guest_cookie_file(path)
+    return ["--cookies", guest or path]
+
+
+def _feed_cookie_copy(cfg):
+    """Throwaway copy of the full jar for a single feed run.
+
+    yt-dlp rewrites its --cookies file after every run and can drop
+    LOGIN_INFO from it (permanently breaking the feeds), so feed runs get a
+    temp copy to mutate instead of the real jar."""
+    src = getattr(cfg, "yt_cookies", "") if cfg is not None else ""
+    if not src or not os.path.isfile(src):
+        return None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(src) or ".",
+                                   prefix=".feed-cookies.")
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+        os.chmod(tmp, 0o600)
+        return tmp
+    except OSError:
+        return None
+
+
+_GUEST_STRIP = ("LOGIN_INFO", "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
+_guest_done = {}
+
+
+def _guest_cookie_file(src):
+    """Auth-stripped copy of src (mode 600), rebuilt when src changes.
+    Returns None if the copy can't be written (caller falls back to src)."""
+    dst = src + ".guest"
+    try:
+        smtime = os.path.getmtime(src)
+        if os.path.exists(dst) and _guest_done.get(dst) == smtime:
+            return dst
+        kept = []
+        with open(src, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if (not line.startswith("#") and len(parts) >= 7
+                        and parts[5] in _GUEST_STRIP):
+                    continue
+                kept.append(line)
+        tmp = dst + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(kept)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dst)
+        _guest_done[dst] = smtime
+        return dst
+    except OSError:
+        return None
 
 
 def search(cfg, term, limit=24):
@@ -101,15 +161,22 @@ def feed(cfg, url, limit=30):
     """Flat list of a logged-in feed/playlist URL (subscriptions, history,
     liked, mixes, channel pages). Same dict shape as search()."""
     tmpl = SEP.join(["%(id)s", "%(title)s", "%(duration)s", "%(channel)s"])
+    jar = _feed_cookie_copy(cfg)
     cmd = [
         "yt-dlp", "--flat-playlist", "--no-warnings", "--playlist-end", str(limit),
         "--socket-timeout", "10", "--print", tmpl,
-    ] + _cookie_args(cfg) + [url]
+    ] + (["--cookies", jar] if jar else []) + [url]
     try:
         proc = _run(cmd, timeout=60)
     except subprocess.TimeoutExpired:
         log.warning("feed timeout for %s", url)
         return []
+    finally:
+        if jar:
+            try:
+                os.unlink(jar)
+            except OSError:
+                pass
     results = []
     for line in proc.stdout.splitlines():
         parts = line.split(SEP)
