@@ -181,7 +181,8 @@ class Pages:
                 [xmlutil.menu_item(
                     "Nothing here - login cookies may be missing/stale",
                     u("/xml/home.xml"))])
-            return self._doc(host, xmlutil.search_results([section]))
+            return self._doc(host, xmlutil.list_page(
+                label, [section], header_image=u("/static/img/icon.png")))
         items = []
         for r in results:
             vid = r["id"] or ""
@@ -202,7 +203,8 @@ class Pages:
         if not items:
             items = [xmlutil.menu_item("No playable entries", u("/xml/home.xml"))]
         section = xmlutil.section(xmlutil.divider(label), items)
-        return self._doc(host, xmlutil.search_results([section]))
+        return self._doc(host, xmlutil.list_page(
+            label, [section], header_image=u("/static/img/icon.png")))
 
     def yt_detail(self, host, vid):
         u = lambda p: self.u(host, p)
