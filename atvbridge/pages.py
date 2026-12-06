@@ -243,7 +243,7 @@ class Pages:
         # Resolve in a worker with a bounded wait. First play of a long
         # video can mean downloading 100+ MB before the player page can be
         # built; an unbounded handler starves the ATV's XHR until it gives
-        # up with "HTTP 0". After 45s show a preparing dialog instead - the
+        # up with "HTTP 0". After 100s show a preparing dialog instead - the
         # download keeps running and the retry hits the cache instantly.
         box = {}
 
@@ -265,7 +265,7 @@ class Pages:
             log.warning("ytplay %s failed: %s", vid, box["err"])
             return self._doc(host, xmlutil.dialog(
                 "Playback failed", str(box["err"])[:400]))
-        log.info("ytplay %s still preparing after 45s", vid)
+        log.info("ytplay %s still preparing after %ss", vid, 100)
         return self._doc(host, xmlutil.dialog(
             "Preparing video",
             "This video is large and is downloading in the background - "
