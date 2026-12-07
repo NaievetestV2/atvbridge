@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 from . import cookies
 
@@ -588,7 +589,7 @@ def _cache_path(cfg, key):
 # writes #EXT-X-ENDLIST and the session becomes the on-disk cache.
 
 _GROW_SEG_TIME = 6       # target segment seconds
-_GROW_LEAD = 2           # segments published beyond the highest fetched
+_GROW_LEAD = 4           # segments published beyond the highest fetched (~24s buffer)
 _GROW_STALL = 600        # no playlist/segment write for this long -> dead
 _GROW_JOIN_GAP = 30      # playlist silence that means the player left
 _GROW_FIRST_WAIT = 15    # seconds to wait for the first segment
@@ -636,7 +637,7 @@ class GrowSessions:
                 continue
             # ffmpeg is not running after a restart: keep only finished
             # sessions (they are a valid cache), drop partial ones
-            if not self._has_endlist(p):
+            if not self._is_complete(p):
                 shutil.rmtree(p, ignore_errors=True)
 
     @staticmethod
@@ -644,6 +645,21 @@ class GrowSessions:
         try:
             with open(os.path.join(sdir, "index.m3u8")) as f:
                 return "#EXT-X-ENDLIST" in f.read()
+        except OSError:
+            return False
+
+    _TRUNCATED_MARKER = "# ATVBRIDGE-TRUNCATED"
+
+    @classmethod
+    def _is_complete(cls, sdir):
+        """A session is a valid cache only if ffmpeg finished it cleanly.
+        Gracefully-ended sessions (writer died mid-stream, we appended
+        ENDLIST so the player could finish what exists) carry a marker
+        and must not be adopted as complete videos."""
+        try:
+            with open(os.path.join(sdir, "index.m3u8")) as f:
+                text = f.read()
+            return "#EXT-X-ENDLIST" in text and cls._TRUNCATED_MARKER not in text
         except OSError:
             return False
 
@@ -664,18 +680,27 @@ class GrowSessions:
                 return None
             sess = self.sessions.get(key)
             if sess is not None:
+                if sess.failed:
+                    # gracefully-ended truncated session from a dead writer:
+                    # next play starts over via the full-download fallback
+                    shutil.rmtree(sess.dir, ignore_errors=True)
+                    self.sessions.pop(key, None)
+                    self.failed.add(key)
+                    return None
                 if (sess.proc is not None and sess.proc.poll() is not None
                         and not self._has_endlist(sess.dir)):
                     self._fail_locked(sess, "ffmpeg exited early")
                     return None
+                # only re-gate when the player actually left (long gap);
+                # an immediate Play re-press must not yank the playlist
+                # back to segment 0 under a playing session
+                if time.time() - sess.last_req > _GROW_JOIN_GAP:
+                    sess.highest = None
                 sess.last_req = time.time()
-                # fresh play request = re-gate: the (re)joining player must
-                # start at segment 0, not at the live edge
-                sess.highest = None
                 return sess
             sdir = self.dir_for(key)
             if os.path.isdir(sdir):
-                if self._has_endlist(sdir):     # finished earlier: pure cache
+                if self._is_complete(sdir):     # finished earlier: pure cache
                     sess = _GrowSession(key, sdir, None)
                     self.sessions[key] = sess
                     return sess
@@ -735,7 +760,35 @@ class GrowSessions:
         except Exception:
             pass
 
-    def _fail_locked(self, sess, why):
+    def _fail_locked(self, sess, why, keep_segments=False):
+        """Mark a session dead. With keep_segments and segments already on
+        disk, end the playlist gracefully (ENDLIST + truncation marker)
+        and keep the session registered so a player mid-playback can
+        finish what exists instead of getting 404s; the next fresh play
+        discards it and falls back to the full download. Without segments
+        (or when evicting for capacity) the directory is deleted as before."""
+        kept = False
+        segs = []
+        if keep_segments:
+            pl = os.path.join(sess.dir, "index.m3u8")
+            try:
+                with open(pl) as f:
+                    text = f.read()
+                segs, _ended = self._parse(text)
+                if segs:
+                    if "#EXT-X-ENDLIST" not in text:
+                        with open(pl, "a") as f:
+                            f.write(self._TRUNCATED_MARKER + "\n#EXT-X-ENDLIST\n")
+                    kept = True
+            except OSError:
+                kept = False
+        if kept:
+            log.warning("yt grow: %s failed (%s) - keeping %d segments playable",
+                        sess.key, why, len(segs))
+            self._kill(sess)
+            sess.proc = None
+            sess.failed = why
+            return
         log.warning("yt grow: %s failed (%s)", sess.key, why)
         self._kill(sess)
         shutil.rmtree(sess.dir, ignore_errors=True)
@@ -763,7 +816,13 @@ class GrowSessions:
                 for sess in list(self.sessions.values()):
                     now = time.time()
                     if sess.proc is None:      # adopted finished cache
-                        if not os.path.isdir(sess.dir):
+                        if sess.failed and now - sess.last_req > 300:
+                            # truncated session drained: clean up so the
+                            # next play falls back to a full download
+                            shutil.rmtree(sess.dir, ignore_errors=True)
+                            self.sessions.pop(sess.key, None)
+                            self.failed.add(sess.key)
+                        elif not os.path.isdir(sess.dir):
                             self.sessions.pop(sess.key, None)
                         continue
                     rc = sess.proc.poll()
@@ -778,7 +837,8 @@ class GrowSessions:
                                     err = f.read()[-300:]
                             except OSError:
                                 pass
-                            self._fail_locked(sess, f"rc={rc} {err}".strip())
+                            self._fail_locked(sess, f"rc={rc} {err}".strip(),
+                                                keep_segments=True)
                         continue
                     # stall: no new playlist write for _GROW_STALL seconds
                     pl = os.path.join(sess.dir, "index.m3u8")
@@ -787,7 +847,8 @@ class GrowSessions:
                     except OSError:
                         last = sess.created
                     if now - max(last, sess.created) > _GROW_STALL:
-                        self._fail_locked(sess, "stalled (no segments)")
+                        self._fail_locked(sess, "stalled (no segments)",
+                                            keep_segments=True)
 
     # ---------- serving ----------
 
@@ -811,21 +872,26 @@ class GrowSessions:
                 dur = None
         return segs, ended
 
-    def _read_playlist(self, sess, wait):
+    def _read_playlist(self, sess, wait, min_segs=1):
         path = os.path.join(sess.dir, "index.m3u8")
         deadline = time.time() + wait
+        segs, ended = [], False
         while True:
             try:
                 with open(path) as f:
                     text = f.read()
                 segs, ended = self._parse(text)
-                if segs or ended:
+                if ended or len(segs) >= min_segs:
                     return segs, ended
             except OSError:
                 pass
             if sess.proc is not None and sess.proc.poll() is not None:
+                if segs:
+                    return segs, ended
                 raise RuntimeError("video stream failed to start")
             if time.time() >= deadline:
+                if segs:
+                    return segs, ended
                 raise RuntimeError("stream did not start")
             time.sleep(0.3)
 
@@ -835,7 +901,7 @@ class GrowSessions:
             if sess is None:
                 # finished session from before a restart: adopt from disk
                 sdir = self.dir_for(key)
-                if os.path.isdir(sdir) and self._has_endlist(sdir):
+                if os.path.isdir(sdir) and self._is_complete(sdir):
                     sess = _GrowSession(key, sdir, None)
                     self.sessions[key] = sess
                 else:
@@ -846,7 +912,11 @@ class GrowSessions:
             if now - sess.last_req > _GROW_JOIN_GAP:
                 sess.highest = None
             sess.last_req = now
-        segs, ended = self._read_playlist(sess, wait)
+            joining = sess.highest is None
+        # a joining player waits until a small buffer exists (2 segments)
+        # so a slow start doesn't stall it right after segment 0; on
+        # timeout whatever is available is served
+        segs, ended = self._read_playlist(sess, wait, min_segs=2 if joining else 1)
         with self.lock:
             if ended:
                 shown = segs
@@ -875,7 +945,7 @@ class GrowSessions:
                 sess = self.sessions.get(key)
                 if sess is None:
                     sdir = self.dir_for(key)
-                    if os.path.isdir(sdir) and self._has_endlist(sdir):
+                    if os.path.isdir(sdir) and self._is_complete(sdir):
                         sess = _GrowSession(key, sdir, None)
                         self.sessions[key] = sess
                     elif pi == 0:
@@ -1093,14 +1163,23 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
         made = []
         if plan["kind"] in ("remux", "transcode"):
             v = os.path.join(cfg.yt_cache_dir, cache_key + ".v.mp4")
-            _fetch_to(plan["video_url"], v, ua)
+            jobs = [(plan["video_url"], v)]
             made.append(v)
             inputs = ["-i", v]
             if plan.get("audio_url"):
                 a = os.path.join(cfg.yt_cache_dir, cache_key + ".a.m4a")
-                _fetch_to(plan["audio_url"], a, ua)
+                jobs.append((plan["audio_url"], a))
                 made.append(a)
                 inputs += ["-i", a, "-map", "0:v:0", "-map", "1:a:0"]
+            # throttled streams: fetch video+audio in parallel (each is
+            # rate-limited per-connection, sequential took >100s/title)
+            if len(jobs) > 1:
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    futs = [ex.submit(_fetch_to, u, p, ua) for u, p in jobs]
+                    for fut in futs:
+                        fut.result()  # propagate first failure
+            else:
+                _fetch_to(jobs[0][0], jobs[0][1], ua)
             if plan["kind"] == "remux":
                 inputs += ["-c", "copy"]
             else:
@@ -1171,11 +1250,17 @@ def resolve(cfg, target):
         return {"kind": "url", "location": plan["url"], "title": title,
                 "description": description, "thumb": thumb}
     key = re.sub(r"[^\w-]", "_", str(vid))[:64]
-    # long split-format videos: play while downloading (local growing HLS).
-    # Finished grow sessions double as the cache; short videos keep the
-    # plain remux path (a finished .mp4 is seekable and already proven).
-    dur = info.get("duration") or 0
-    if plan["kind"] in ("remux", "transcode") and dur >= 600:
+    # finished remux cache: instant local file, no network at all
+    cached = _cache_path(cfg, key)
+    if os.path.exists(cached) and os.path.getsize(cached) > 0:
+        return {"kind": "file", "location": cached, "title": title,
+                "description": description, "thumb": thumb}
+    # split-format videos (any length): play while downloading via local
+    # growing HLS. Download-then-remux first plays routinely take >100s
+    # (throttled googlevideo streams), which reads to the user as
+    # "doesn't work"; grow starts in seconds and finishes in background.
+    # Finished grow sessions double as the cache.
+    if plan["kind"] in ("remux", "transcode"):
         grow = grow_sessions(cfg)
         sess = grow.get_or_start(key, plan)
         if sess is not None:
