@@ -10,7 +10,14 @@ WorkingDirectory=__DIR__
 ExecStart=/usr/bin/python3 __DIR__/run.py
 # allow binding privileged ports 53/80/443 without running as root
 AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# CAP_NET_RAW must stay in the bounding set: /usr/bin/python3.12 carries file
+# capabilities (cap_net_bind_service,cap_net_raw=eip), and execve() fails with
+# EPERM ("Operation not permitted") if any file capability is outside the
+# bounding set - which breaks yt-dlp/ffmpeg subprocesses ("no internet" on ATV).
+# CAP_DAC_READ_SEARCH: the service runs as root but ~/.mozilla/firefox is 0700
+# owned by the desktop user; without a DAC bypass glob() finds no cookie DB and
+# feeds silently fall back to the stale netscape jar (dead YouTube login).
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_READ_SEARCH
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
