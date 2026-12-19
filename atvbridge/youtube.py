@@ -594,10 +594,18 @@ _GROW_STALL = 600        # no playlist/segment write for this long -> dead
 _GROW_JOIN_GAP = 30      # playlist silence that means the player left
 _GROW_FIRST_WAIT = 15    # seconds to wait for the first segment
 
+# googlevideo occasionally RSTs a connection mid-download (~2 MB in).
+# Without -reconnect ffmpeg treats the reset as EOF: the audio input dies,
+# ffmpeg keeps going video-only, exits 0 with a clean ENDLIST - and the
+# video plays with the sound gone from that point on. -reconnect makes it
+# re-issue the request with a Range header from the current offset.
+_RECONNECT = ["-reconnect", "1", "-reconnect_streamed", "1",
+              "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2"]
+
 
 class _GrowSession:
     __slots__ = ("key", "dir", "proc", "created", "last_write", "last_req",
-                 "highest", "failed")
+                 "highest", "failed", "expect_audio")
 
     def __init__(self, key, sdir, proc):
         self.key = key
@@ -607,6 +615,7 @@ class _GrowSession:
         self.last_write = time.time()
         self.last_req = time.time()
         self.highest = None   # highest segment index the ATV has fetched
+        self.expect_audio = None  # None = unknown (adopted cache)
         self.failed = None
 
 
@@ -663,6 +672,51 @@ class GrowSessions:
         except OSError:
             return False
 
+    _AUDIOOK = ".audiook"   # sentinel: audio validated after a clean finish
+
+    @staticmethod
+    def _has_audio_packets(path):
+        """True when a segment contains at least one audio packet."""
+        try:
+            r = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a",
+                 "-count_packets", "-show_entries", "stream=nb_read_packets",
+                 "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=30)
+        except Exception:
+            return True    # can't prove it broken: never fail a good session
+        out = [l for l in r.stdout.strip().splitlines() if l.strip()]
+        return bool(out) and out[0] not in ("0", "N/A")
+
+    def _audio_died(self, sdir, expect_audio):
+        """True when ffmpeg exited rc=0 with a clean ENDLIST but its audio
+        input had died mid-download (googlevideo RST): the tail segments
+        carry no audio packets. Such sessions must never become cache."""
+        if os.path.exists(os.path.join(sdir, self._AUDIOOK)):
+            return False
+        try:
+            segs = sorted(n for n in os.listdir(sdir)
+                          if re.fullmatch(r"seg\d+\.ts", n))
+        except OSError:
+            return False
+        if len(segs) < 2:
+            return False
+        if self._has_audio_packets(os.path.join(sdir, segs[-1])):
+            return False
+        if expect_audio:
+            return True    # separate audio stream exists: it must be here
+        # plan unknown/no separate audio: only dead if audio was there
+        # at the start and vanished later (a video with no audio at all
+        # has none in the first segment either)
+        return self._has_audio_packets(os.path.join(sdir, segs[0]))
+
+    def _mark_audio_ok(self, sdir):
+        try:
+            with open(os.path.join(sdir, self._AUDIOOK), "w") as f:
+                f.write(str(int(time.time())))
+        except OSError:
+            pass
+
     def dir_for(self, key):
         return os.path.join(self.base, key + ".hls")
 
@@ -701,6 +755,14 @@ class GrowSessions:
             sdir = self.dir_for(key)
             if os.path.isdir(sdir):
                 if self._is_complete(sdir):     # finished earlier: pure cache
+                    if self._audio_died(sdir, bool(plan.get("audio_url"))):
+                        # pre-fix leftover with a silent tail: drop it and
+                        # start a fresh session instead of serving it
+                        log.warning("yt grow: %s cached copy lost its audio "
+                                    "- respawning", key)
+                        shutil.rmtree(sdir, ignore_errors=True)
+                        return self._spawn(key, plan, sdir)
+                    self._mark_audio_ok(sdir)
                     sess = _GrowSession(key, sdir, None)
                     self.sessions[key] = sess
                     return sess
@@ -719,12 +781,14 @@ class GrowSessions:
         os.makedirs(sdir, exist_ok=True)
         ua = self.cfg.iptv_user_agent
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-nostdin",
-               "-user_agent", ua, "-i", plan["video_url"]]
+               "-user_agent", ua] + _RECONNECT + ["-i", plan["video_url"]]
         if plan.get("audio_url"):
-            cmd += ["-user_agent", ua, "-i", plan["audio_url"],
-                    "-map", "0:v:0", "-map", "1:a:0"]
+            cmd += ["-user_agent", ua] + _RECONNECT + [
+                "-i", plan["audio_url"], "-map", "0:v:0", "-map", "1:a:0"]
         else:
-            cmd += ["-map", "0:v:0"]
+            # keep embedded audio when there is no separate audio stream
+            # (the old `-map 0:v:0` alone silently dropped it)
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
         if plan["kind"] == "transcode":
             cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                     "-c:a", "aac", "-b:a", "128k"]
@@ -745,6 +809,7 @@ class GrowSessions:
         finally:
             errf.close()
         sess = _GrowSession(key, sdir, proc)
+        sess.expect_audio = bool(plan.get("audio_url"))
         self.sessions[key] = sess
         return sess
 
@@ -776,9 +841,17 @@ class GrowSessions:
                     text = f.read()
                 segs, _ended = self._parse(text)
                 if segs:
-                    if "#EXT-X-ENDLIST" not in text:
-                        with open(pl, "a") as f:
-                            f.write(self._TRUNCATED_MARKER + "\n#EXT-X-ENDLIST\n")
+                    if self._TRUNCATED_MARKER not in text:
+                        # re-emit the playlist with the marker in front of
+                        # ENDLIST (ffmpeg may already have written ENDLIST,
+                        # e.g. when we detect a dead audio input after a
+                        # clean rc=0 finish)
+                        lines = [l for l in text.splitlines()
+                                 if l.strip() != "#EXT-X-ENDLIST"]
+                        lines.append(self._TRUNCATED_MARKER)
+                        lines.append("#EXT-X-ENDLIST")
+                        with open(pl, "w") as f:
+                            f.write("\n".join(lines) + "\n")
                     kept = True
             except OSError:
                 kept = False
@@ -828,8 +901,20 @@ class GrowSessions:
                     rc = sess.proc.poll()
                     if rc is not None:
                         if rc == 0 and self._has_endlist(sess.dir):
-                            log.info("yt grow: %s finished", sess.key)
-                            sess.proc = None    # stays as cache
+                            if self._audio_died(sess.dir,
+                                                bool(sess.expect_audio)):
+                                # clean finish but the audio input died
+                                # mid-download: keep the video playable up
+                                # to the last good segment, but mark it
+                                # truncated so it never becomes cache
+                                log.warning("yt grow: %s finished but audio "
+                                            "died mid-stream", sess.key)
+                                self._fail_locked(sess, "audio died mid-stream",
+                                                  keep_segments=True)
+                            else:
+                                self._mark_audio_ok(sess.dir)
+                                log.info("yt grow: %s finished", sess.key)
+                                sess.proc = None    # stays as cache
                         else:
                             err = ""
                             try:
