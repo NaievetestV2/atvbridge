@@ -28,7 +28,10 @@ def ensure_cert(cfg):
     try:
         with open(meta_path) as f:
             meta = json.load(f)
-        stale = meta != expected
+        # only domain changes invalidate the cert: an IP change (DHCP,
+        # hotspot, network move) must NOT rotate it, or the profile
+        # already installed on the ATV would stop trusting us
+        stale = meta.get("domains") != all_domains
         # also regenerate if the cert expires within 30 days
         with open(cert_path, "rb") as f:
             cert = x509.load_pem_x509_certificate(f.read())
