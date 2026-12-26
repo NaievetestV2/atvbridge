@@ -269,6 +269,11 @@ class Pages:
         if not meta.get("title"):
             # watch page was rate-limited or opened cold - oEmbed still works
             meta = youtube.oembed_meta(vid) or meta
+        # start the grow session NOW in the background: by the time the user
+        # presses Play, ffmpeg + the first segment are usually ready and
+        # playback starts without the long initial spinner
+        threading.Thread(target=youtube.prewarm, args=(self.cfg, vid),
+                         daemon=True).start()
         bottom = ""
         extra = []
         if rel:

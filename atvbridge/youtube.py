@@ -10,7 +10,6 @@ Never cache googlevideo URLs (they expire in ~6h) - cache the remuxed file.
 
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -592,7 +591,12 @@ _GROW_SEG_TIME = 6       # target segment seconds
 _GROW_LEAD = 4           # segments published beyond the highest fetched (~24s buffer)
 _GROW_STALL = 600        # no playlist/segment write for this long -> dead
 _GROW_JOIN_GAP = 30      # playlist silence that means the player left
-_GROW_FIRST_WAIT = 15    # seconds to wait for the first segment
+# Seconds to wait for the first segment. googlevideo sometimes takes 30-40s
+# to produce it (observed worst: 36s); failing at 15s answered 502 "stream
+# did not start" and the ATV reported "failed to play" - retried, it failed
+# the same way again = the "in pairs" symptom. 60s covers the observed worst
+# with margin; the request just holds the ATV spinner, which is honest.
+_GROW_FIRST_WAIT = 60
 
 # googlevideo occasionally RSTs a connection mid-download (~2 MB in).
 # Without -reconnect ffmpeg treats the reset as EOF: the audio input dies,
@@ -775,6 +779,15 @@ class GrowSessions:
             if len(running) >= self.cfg.yt_max_grow:
                 return None
             return self._spawn(key, plan, sdir)
+
+    def has(self, key):
+        """True when prewarming would gain nothing: session already runs,
+        finished copy on disk, or the key already failed."""
+        with self.lock:
+            if key in self.sessions or key in self.failed:
+                return True
+        sdir = self.dir_for(key)
+        return os.path.isdir(sdir) and self._is_complete(sdir)
 
     def _spawn(self, key, plan, sdir):
         shutil.rmtree(sdir, ignore_errors=True)
@@ -1023,7 +1036,10 @@ class GrowSessions:
         its download reaches it. Segment URLs are absolute (cross-key)."""
         parts = list(keys) * max(1, int(repeats))
         entries = []          # (dur, absolute_url)
-        target = 1
+        # same no-drift rule as _render: a chained playlist is refreshed by
+        # the player while the current part grows, so TARGETDURATION must be
+        # constant for the life of the session
+        target = 10
         complete = True
         for pi, key in enumerate(parts):
             with self.lock:
@@ -1061,7 +1077,6 @@ class GrowSessions:
             if pi > 0 and entries:
                 entries.append((0.0, "#EXT-X-DISCONTINUITY"))
             for dur, name in shown:
-                target = max(target, int(math.ceil(dur)))
                 url = f"https://{host}/hls/yt/{key}/{name}"
                 if pi > 0:
                     url += f"?r={pi}"
@@ -1084,7 +1099,15 @@ class GrowSessions:
 
     @staticmethod
     def _render(shown, ended):
-        target = max(int(math.ceil(d)) for d, _ in shown)
+        # EXT-X-TARGETDURATION MUST NOT change between versions of a media
+        # playlist (RFC 8216 4.3.3.1). Computing it from the shown segments
+        # made it drift 7 -> 8 as the reveal grew past segment 4, and the
+        # ATV3's strict 2012-era player rejects a refresh whose target
+        # duration changed - playback died right after the first segment.
+        # Fixed for the life of the session: 10 covers every segment the
+        # hls_time=6 remux produces for realistic GOPs (<=4s keyframes, and
+        # even GOP 5 lands on exactly 10.0s), with no drift.
+        target = 10
         out = ["#EXTM3U", "#EXT-X-VERSION:3",
                f"#EXT-X-TARGETDURATION:{target}",
                "#EXT-X-MEDIA-SEQUENCE:0"]
@@ -1302,6 +1325,42 @@ def _ffmpeg_remap(cfg, kind, plan, info, cache_key):
                 pass
     _evict(cfg)
     return out
+
+
+_prewarm_lock = threading.Lock()
+_prewarming = set()        # keys currently being prewarmed (dedupe spam)
+
+
+def prewarm(cfg, vid):
+    """Start the grow session as soon as the DETAIL page opens (the user is
+    about to press Play), so by Play time ffmpeg is running and the first
+    segment usually exists - the first playlist request then returns at once
+    instead of holding the ATV spinner for the whole startup.
+
+    Best-effort background work: never raises, never falls through to the
+    full-download fallback (get_or_start is cap-aware and returns None when
+    the grow cap is full - a video the user never plays must not start a
+    100+ MB download), and skips keys that are running/cached/failed."""
+    key = re.sub(r"[^\w-]", "_", str(vid))[:64]
+    grow = grow_sessions(cfg)
+    if grow.has(key):
+        return
+    with _prewarm_lock:
+        if key in _prewarming:
+            return
+        _prewarming.add(key)
+    try:
+        info = _fetch_info(cfg, vid)
+        plan = _pick(info)
+        if plan["kind"] in ("remux", "transcode"):
+            sess = grow.get_or_start(key, plan)
+            if sess is not None:
+                log.info("yt prewarm: %s ready before Play", key)
+    except Exception as e:  # noqa: BLE001 - best effort only
+        log.debug("yt prewarm %s: %s", vid, e)
+    finally:
+        with _prewarm_lock:
+            _prewarming.discard(key)
 
 
 def resolve(cfg, target):
